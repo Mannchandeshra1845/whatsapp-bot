@@ -42,7 +42,7 @@ let sentToday = 0;
 let limitPerDay = 12;
 let minDelay = 110;
 let maxDelay = 130;
-let activeCategory = 'girls';
+let activeCategory = 'jewelry';
 
 let msgTemplates = {
     boys: `Hi {storeName}! 👋\n\nमैंने आपका Instagram page देखा, मेन्स collection बहुत ही शानदार है! मैं एक student web developer हूँ और मैंने आपके स्टोर के लिए एक special 3D Mobile website बनाई है। देखना चाहेंगे? "YES" रिप्लाई करें! ✨`,
@@ -50,11 +50,7 @@ let msgTemplates = {
     jewelry: `Hi {storeName}! 👋\n\nमैंने आपका Jewellery collection देखा, डिज़ाइन्स बहुत ही शानदार हैं! मैं एक student web developer हूँ और मैंने आपकी ज्वेलरी शॉप के लिए एक special 3D Mobile website बनाई है। देखना चाहेंगे? "YES" रिप्लाई करें! ✨`
 };
 
-let storesQueues = {
-    boys: [],
-    girls: [],
-    jewelry: []
-};
+let storesQueues = { boys: [], girls: [], jewelry: [] };
 
 const categoryNames = {
     boys: "👔 Boys / Men's Stores",
@@ -97,25 +93,16 @@ function loadSavedData() {
 function saveData() {
     try {
         fs.writeFileSync(DATA_FILE, JSON.stringify({
-            storesQueues,
-            msgTemplates,
-            limitPerDay,
-            minDelay,
-            maxDelay,
-            activeCategory,
-            sentToday,
-            lastResetDate,
-            isRunning
+            storesQueues, msgTemplates, limitPerDay, minDelay,
+            maxDelay, activeCategory, sentToday, lastResetDate, isRunning
         }, null, 2));
     } catch (e) {}
 }
 
 loadSavedData();
 
-// ================= ANTI-SLEEP & SOCKET HEARTBEAT ================= //
 const RENDER_EXTERNAL_URL = process.env.RENDER_EXTERNAL_URL || "https://whatsapp-bot-6ig6.onrender.com";
 
-// 1. Render ने 24/7 जागृत रखवा माटे दर 4 मिनिटे Self-Ping (2-3 hour delay होय तो पण Sleep नहीं थाय)
 setInterval(() => {
     const isNewDay = checkDailyReset();
     if (isNewDay && isRunning && isConnected) {
@@ -125,17 +112,13 @@ setInterval(() => {
     https.get(`${RENDER_EXTERNAL_URL}/ping`, () => {}).on('error', () => {});
 }, 4 * 60 * 1000);
 
-// 2. WhatsApp Socket ने दर 2 मिनिटे Active रखवा माटे Heartbeat (Clock icon नहीं आवे)
 setInterval(async () => {
     if (sock && isConnected) {
-        try {
-            await sock.sendPresenceUpdate('available');
-        } catch (e) {}
+        try { await sock.sendPresenceUpdate('available'); } catch (e) {}
     }
 }, 2 * 60 * 1000);
 
 app.get('/ping', (req, res) => res.status(200).send('OK'));
-// ================================================================= //
 
 async function connectToWhatsApp(shouldPair = false) {
     try {
@@ -154,7 +137,11 @@ async function connectToWhatsApp(shouldPair = false) {
             emitOwnEvents: false,
             markOnlineOnConnect: true,
             syncFullHistory: false,
-            generateHighQualityLinkPreview: false
+            generateHighQualityLinkPreview: false,
+            // Clock Error Fix: Dummy getMessage function
+            getMessage: async (key) => {
+                return { conversation: 'Bot Dispatcher Message' };
+            }
         });
 
         sock.ev.on('connection.update', async (update) => {
@@ -165,13 +152,13 @@ async function connectToWhatsApp(shouldPair = false) {
                 setTimeout(async () => {
                     try {
                         const code = await sock.requestPairingCode(MY_NUMBER);
-                        statusMessage = `📲 TARO PAIRING CODE: ${code} (WhatsApp ma Link karo)`;
+                        statusMessage = `📲 TARO PAIRING CODE: ${code}`;
                         console.log(`\n========================================`);
                         console.log(`🔥 TARO PAIRING CODE: ${code}`);
                         console.log(`========================================\n`);
                     } catch (e) {
                         hasRequestedCode = false;
-                        statusMessage = "⚠️ Click 'Get New QR / Reconnect WhatsApp' to get Pairing Code.";
+                        statusMessage = "⚠️ Click 'Get New QR / Reconnect' to fetch code.";
                     }
                 }, 2000);
             }
@@ -195,7 +182,7 @@ async function connectToWhatsApp(shouldPair = false) {
                 } else {
                     isRunning = false;
                     saveData();
-                    statusMessage = "📲 Not Connected. Click 'Get New QR / Reconnect WhatsApp' below.";
+                    statusMessage = "📲 Not Connected. Click 'Get New QR / Reconnect' below.";
                 }
             }
         });
@@ -210,7 +197,7 @@ connectToWhatsApp(true);
 
 app.get('/', (req, res) => {
     checkDailyReset();
-    if (!storesQueues[activeCategory]) activeCategory = 'girls';
+    if (!storesQueues[activeCategory]) activeCategory = 'jewelry';
     const currentQueue = storesQueues[activeCategory] || [];
     const currentMsg = msgTemplates[activeCategory] || '';
 
@@ -219,7 +206,7 @@ app.get('/', (req, res) => {
         const diffMin = Math.max(1, Math.ceil((nextSendTime - Date.now()) / 60000));
         timerText = `<br><span style="color:#38bdf8;">⏱️ Auto-Pilot <b>ON</b> (Next message in ~${diffMin} min)</span>`;
     } else if (isRunning) {
-        timerText = `<br><span style="color:#38bdf8;">🔄 Auto-Pilot <b>ON</b> (Will run automatically daily until Stopped)</span>`;
+        timerText = `<br><span style="color:#38bdf8;">🔄 Auto-Pilot <b>ON</b> (Will run automatically daily)</span>`;
     }
 
     res.send(`
@@ -259,7 +246,6 @@ app.get('/', (req, res) => {
     </head>
     <body>
 
-        <!-- Card 1: Status & Controls -->
         <div class="card">
             <h2>🤖 Mann's Auto-Dispatcher</h2>
             <div class="status-line">
@@ -288,78 +274,52 @@ app.get('/', (req, res) => {
             </form>
         </div>
 
-        <!-- Card 2: Category Switcher -->
         <div class="card">
             <h2>📂 Select Category (Switch)</h2>
-            
             <div class="cat-row ${activeCategory === 'boys' ? 'active' : ''}">
-                <div>
-                    <div class="cat-info">👔 Boys / Men's Stores</div>
-                    <div class="cat-sub">Total: ${storesQueues.boys.length} | Pending: ${storesQueues.boys.filter(s => s.status === 'Pending').length}</div>
-                </div>
-                ${activeCategory === 'boys' 
-                    ? `<span class="badge-active">✅ ACTIVE</span>` 
-                    : `<form action="/switch" method="POST"><input type="hidden" name="category" value="boys"><button type="submit" class="btn-switch">Switch to This</button></form>`}
+                <div><div class="cat-info">👔 Boys / Men's Stores</div><div class="cat-sub">Total: ${storesQueues.boys.length} | Pending: ${storesQueues.boys.filter(s => s.status === 'Pending').length}</div></div>
+                ${activeCategory === 'boys' ? `<span class="badge-active">✅ ACTIVE</span>` : `<form action="/switch" method="POST"><input type="hidden" name="category" value="boys"><button type="submit" class="btn-switch">Switch to This</button></form>`}
             </div>
-
             <div class="cat-row ${activeCategory === 'girls' ? 'active' : ''}">
-                <div>
-                    <div class="cat-info">👗 Girls / Women's Stores</div>
-                    <div class="cat-sub">Total: ${storesQueues.girls.length} | Pending: ${storesQueues.girls.filter(s => s.status === 'Pending').length}</div>
-                </div>
-                ${activeCategory === 'girls' 
-                    ? `<span class="badge-active">✅ ACTIVE</span>` 
-                    : `<form action="/switch" method="POST"><input type="hidden" name="category" value="girls"><button type="submit" class="btn-switch">Switch to This</button></form>`}
+                <div><div class="cat-info">👗 Girls / Women's Stores</div><div class="cat-sub">Total: ${storesQueues.girls.length} | Pending: ${storesQueues.girls.filter(s => s.status === 'Pending').length}</div></div>
+                ${activeCategory === 'girls' ? `<span class="badge-active">✅ ACTIVE</span>` : `<form action="/switch" method="POST"><input type="hidden" name="category" value="girls"><button type="submit" class="btn-switch">Switch to This</button></form>`}
             </div>
-
             <div class="cat-row ${activeCategory === 'jewelry' ? 'active' : ''}">
-                <div>
-                    <div class="cat-info">💍 Girls Jewelry Stores</div>
-                    <div class="cat-sub">Total: ${storesQueues.jewelry.length} | Pending: ${storesQueues.jewelry.filter(s => s.status === 'Pending').length}</div>
-                </div>
-                ${activeCategory === 'jewelry' 
-                    ? `<span class="badge-active">✅ ACTIVE</span>` 
-                    : `<form action="/switch" method="POST"><input type="hidden" name="category" value="jewelry"><button type="submit" class="btn-switch">Switch to This</button></form>`}
+                <div><div class="cat-info">💍 Girls Jewelry Stores</div><div class="cat-sub">Total: ${storesQueues.jewelry.length} | Pending: ${storesQueues.jewelry.filter(s => s.status === 'Pending').length}</div></div>
+                ${activeCategory === 'jewelry' ? `<span class="badge-active">✅ ACTIVE</span>` : `<form action="/switch" method="POST"><input type="hidden" name="category" value="jewelry"><button type="submit" class="btn-switch">Switch to This</button></form>`}
             </div>
         </div>
 
-        <!-- Card 3: Settings -->
         <div class="card">
             <h2>⚙️ Settings (${categoryNames[activeCategory]})</h2>
             <form action="/save" method="POST">
                 <label>Limit/Day:</label>
                 <input type="number" name="limitPerDay" value="${limitPerDay}" required>
-
                 <label>Min Delay (m):</label>
                 <input type="number" name="minDelay" value="${minDelay}" required>
-
                 <label>Max Delay (m):</label>
                 <input type="number" name="maxDelay" value="${maxDelay}" required>
-
                 <label>Msg (for ${categoryNames[activeCategory]}):</label>
                 <textarea name="msgTemplate" rows="5" required>${currentMsg}</textarea>
-
                 <button type="submit" class="btn btn-start">💾 Save Settings</button>
             </form>
         </div>
 
-        <!-- Card 4: Add Stores -->
         <div class="card">
             <h2>➕ Add Stores (${categoryNames[activeCategory]})</h2>
             <form action="/add" method="POST">
-                <textarea name="stores" rows="5" placeholder="Helly Fashion Surat, 919925891081&#10;Shree Boutique Rajkot, 919737011811"></textarea>
+                <textarea name="stores" rows="5" placeholder="Store Name, 919876543210"></textarea>
                 <button type="submit" class="btn btn-add">📥 Add Stores</button>
             </form>
         </div>
 
-        <!-- Card 5: Stores Queue -->
         <div class="card">
             <h2>📋 Stores Queue (${currentQueue.length})</h2>
             <form action="/remove-sent" method="POST">
                 <button type="submit" class="btn btn-remove">🗑️ Remove Already 'Sent' Stores</button>
             </form>
             <div>
-                ${currentQueue.length === 0 ? '<p style="color:#64748b;">Queue is empty. Paste stores above and click Add Stores!</p>' : ''}
+                ${currentQueue.length === 0 ? '<p style="color:#64748b;">Queue is empty.</p>' : ''}
                 ${currentQueue.map((s, i) => `<div class="queue-item">${i + 1}. ${s.name} (${s.phone}) - <b style="color:${s.status === 'Sent' ? '#00a870' : (s.status === 'Failed' || s.status === 'Not on WhatsApp' ? '#ef4444' : '#fbbf24')}">${s.status}</b></div>`).join('')}
             </div>
         </div>
@@ -431,9 +391,12 @@ app.post('/reconnect', async (req, res) => {
         hasRequestedCode = false;
         saveData();
         try { if (sock) sock.end(); } catch (e) {}
+        
+        // This force-deletes the corrupted session keys
         if (fs.existsSync('auth_info_baileys')) {
             fs.rmSync('auth_info_baileys', { recursive: true, force: true });
         }
+        
         statusMessage = "⏳ Generating fresh Pairing Code... Wait 5 seconds & Refresh Page!";
         connectToWhatsApp(true);
     } catch (e) {}
@@ -444,12 +407,8 @@ app.post('/save', (req, res) => {
     limitPerDay = parseInt(req.body.limitPerDay) || 12;
     minDelay = parseInt(req.body.minDelay) || 110;
     maxDelay = parseInt(req.body.maxDelay) || 130;
-    if (req.body.msgTemplate) {
-        msgTemplates[activeCategory] = req.body.msgTemplate;
-    }
-    if (!isRunning) {
-        statusMessage = `💾 Settings Saved for ${categoryNames[activeCategory]}!`;
-    }
+    if (req.body.msgTemplate) msgTemplates[activeCategory] = req.body.msgTemplate;
+    if (!isRunning) statusMessage = `💾 Settings Saved for ${categoryNames[activeCategory]}!`;
     saveData();
     res.redirect('/');
 });
@@ -459,9 +418,7 @@ app.post('/add', (req, res) => {
     const lines = rawInput.split(/\r?\n/);
     let addedCount = 0;
 
-    if (!storesQueues[activeCategory]) {
-        storesQueues[activeCategory] = [];
-    }
+    if (!storesQueues[activeCategory]) storesQueues[activeCategory] = [];
 
     lines.forEach(line => {
         const trimmed = line.trim();
@@ -473,33 +430,20 @@ app.post('/add', (req, res) => {
             const digits10 = phoneMatch[1].replace(/\D/g, '');
             const cleanPhone = '91' + digits10;
 
-            let namePart = trimmed.substring(0, phoneMatch.index)
-                .replace(/[,;\t|]+$/, '')
-                .replace(/^["']|["']$/g, '')
-                .trim();
-
-            if (namePart.includes(',')) {
-                namePart = namePart.split(',')[0].trim();
-            }
-
+            let namePart = trimmed.substring(0, phoneMatch.index).replace(/[,;\t|]+$/, '').replace(/^["']|["']$/g, '').trim();
+            if (namePart.includes(',')) namePart = namePart.split(',')[0].trim();
             if (!namePart) namePart = "Store";
 
             const exists = storesQueues[activeCategory].some(s => s.phone === cleanPhone);
             if (!exists) {
-                storesQueues[activeCategory].push({
-                    name: namePart,
-                    phone: cleanPhone,
-                    status: 'Pending'
-                });
+                storesQueues[activeCategory].push({ name: namePart, phone: cleanPhone, status: 'Pending' });
                 addedCount++;
             }
         }
     });
 
     saveData();
-    statusMessage = addedCount > 0 
-        ? `✅ Successfully added ${addedCount} stores to ${categoryNames[activeCategory]}!` 
-        : `⚠️ 0 new stores added (Check format or already in queue).`;
+    statusMessage = addedCount > 0 ? `✅ Successfully added ${addedCount} stores!` : `⚠️ 0 new stores added.`;
     res.redirect('/');
 });
 
@@ -516,12 +460,11 @@ async function processQueue() {
     checkDailyReset();
     if (!isRunning || !isConnected) return;
 
-    // 24/7 Auto-Pilot: Daily limit puri thay to STOP nahi thay, midnight reset ni raah jose!
     if (sentToday >= limitPerDay) {
         nextSendTime = null;
         statusMessage = `🎯 Daily limit (${sentToday}/${limitPerDay}) done! Auto-resuming at 12:00 AM IST...`;
         saveData();
-        timerId = setTimeout(processQueue, 15 * 60 * 1000); // Dar 15 min e midnight check karse
+        timerId = setTimeout(processQueue, 15 * 60 * 1000); 
         return;
     }
 
@@ -541,13 +484,12 @@ async function processQueue() {
         if (!waCheck || !waCheck.exists) {
             pendingStore.status = 'Not on WhatsApp';
             saveData();
-            statusMessage = `⚠️ ${pendingStore.name} is not on WhatsApp. Skipping to next in 5 sec...`;
+            statusMessage = `⚠️ ${pendingStore.name} is not on WhatsApp. Skipping...`;
             if (isRunning) timerId = setTimeout(processQueue, 5000);
             return;
         }
 
         const jid = waCheck.jid;
-
         try {
             await sock.presenceSubscribe(jid);
             await sleep(800);
