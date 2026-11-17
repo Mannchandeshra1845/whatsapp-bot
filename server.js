@@ -1,15 +1,19 @@
 const express = require('express');
-const { makeWASocket, useMultiFileAuthState, Browsers, DisconnectReason } = require('@whiskeysockets/baileys');
+const {
+    makeWASocket,
+    useMultiFileAuthState,
+    Browsers,
+    DisconnectReason,
+    makeCacheableSignalKeyStore
+} = require('@whiskeysockets/baileys');
 const pino = require('pino');
 const fs = require('fs');
 const https = require('https');
 
 const app = express();
-// Large store lists (100+ stores) add karva mate limit 50mb kari didhi che
 app.use(express.urlencoded({ extended: true, limit: '50mb', parameterLimit: 50000 }));
 app.use(express.json({ limit: '50mb' }));
 
-// Crash-Guard: Bad MAC ke session errors thi server kadi crash nahi thay
 process.on('uncaughtException', (err) => {
     console.log('Handled System Warning:', err.message);
 });
@@ -19,6 +23,7 @@ process.on('unhandledRejection', (err) => {
 
 const DATA_FILE = './bot_data.json';
 const MY_NUMBER = "918401690936";
+const logger = pino({ level: 'silent' });
 
 let sock = null;
 let isConnected = false;
@@ -26,12 +31,17 @@ let isRunning = false;
 let hasRequestedCode = false;
 let statusMessage = "⏳ Connecting to WhatsApp...";
 let timerId = null;
+let nextSendTime = null;
 
-// Default State
+function getISTDate() {
+    return new Date(new Date().getTime() + (5.5 * 60 * 60 * 1000)).toISOString().split('T')[0];
+}
+
+let lastResetDate = getISTDate();
 let sentToday = 0;
-let limitPerDay = 15;
-let minDelay = 5;
-let maxDelay = 8;
+let limitPerDay = 12;
+let minDelay = 110;
+let maxDelay = 130;
 let activeCategory = 'girls';
 
 let msgTemplates = {
@@ -52,7 +62,18 @@ const categoryNames = {
     jewelry: "💍 Girls Jewelry Stores"
 };
 
-// Auto-Load & Auto-Save Functions (Jethi stores udi na jay)
+function checkDailyReset() {
+    const today = getISTDate();
+    if (lastResetDate !== today) {
+        sentToday = 0;
+        lastResetDate = today;
+        saveData();
+        console.log(`🌅 New Day (${today})! Daily counter automatically reset to 0.`);
+        return true;
+    }
+    return false;
+}
+
 function loadSavedData() {
     try {
         if (fs.existsSync(DATA_FILE)) {
@@ -64,7 +85,10 @@ function loadSavedData() {
             if (raw.maxDelay) maxDelay = raw.maxDelay;
             if (raw.activeCategory) activeCategory = raw.activeCategory;
             if (typeof raw.sentToday === 'number') sentToday = raw.sentToday;
+            if (raw.lastResetDate) lastResetDate = raw.lastResetDate;
+            if (typeof raw.isRunning === 'boolean') isRunning = raw.isRunning;
         }
+        checkDailyReset();
     } catch (e) {
         console.log('Starting with fresh data.');
     }
@@ -79,36 +103,58 @@ function saveData() {
             minDelay,
             maxDelay,
             activeCategory,
-            sentToday
+            sentToday,
+            lastResetDate,
+            isRunning
         }, null, 2));
     } catch (e) {}
 }
 
 loadSavedData();
 
-// ================= ANTI-SLEEP ENGINE ================= //
+// ================= ANTI-SLEEP & SOCKET HEARTBEAT ================= //
 const RENDER_EXTERNAL_URL = process.env.RENDER_EXTERNAL_URL || "https://whatsapp-bot-6ig6.onrender.com";
+
+// 1. Render ने 24/7 जागृत रखवा माटे दर 4 मिनिटे Self-Ping (2-3 hour delay होय तो पण Sleep नहीं थाय)
 setInterval(() => {
+    const isNewDay = checkDailyReset();
+    if (isNewDay && isRunning && isConnected) {
+        if (timerId) clearTimeout(timerId);
+        processQueue();
+    }
     https.get(`${RENDER_EXTERNAL_URL}/ping`, () => {}).on('error', () => {});
 }, 4 * 60 * 1000);
 
+// 2. WhatsApp Socket ने दर 2 मिनिटे Active रखवा माटे Heartbeat (Clock icon नहीं आवे)
+setInterval(async () => {
+    if (sock && isConnected) {
+        try {
+            await sock.sendPresenceUpdate('available');
+        } catch (e) {}
+    }
+}, 2 * 60 * 1000);
+
 app.get('/ping', (req, res) => res.status(200).send('OK'));
-// ===================================================== //
+// ================================================================= //
 
 async function connectToWhatsApp(shouldPair = false) {
     try {
         const { state, saveCreds } = await useMultiFileAuthState('auth_info_baileys');
         
         sock = makeWASocket({
-            auth: state,
+            auth: {
+                creds: state.creds,
+                keys: makeCacheableSignalKeyStore(state.keys, logger)
+            },
             printQRInTerminal: false,
-            logger: pino({ level: 'silent' }),
+            logger: logger,
             browser: Browsers.macOS('Chrome'),
             connectTimeoutMs: 60000,
-            keepAliveIntervalMs: 25000,
+            keepAliveIntervalMs: 20000,
             emitOwnEvents: false,
             markOnlineOnConnect: true,
-            syncFullHistory: false
+            syncFullHistory: false,
+            generateHighQualityLinkPreview: false
         });
 
         sock.ev.on('connection.update', async (update) => {
@@ -133,16 +179,22 @@ async function connectToWhatsApp(shouldPair = false) {
             if (connection === 'open') {
                 isConnected = true;
                 hasRequestedCode = false;
-                statusMessage = isRunning ? `🚀 Dispatcher Running (${categoryNames[activeCategory]})` : "✔️ WhatsApp Connected! Ready to send.";
                 console.log('✅ WhatsApp Connected Successfully!');
+                if (isRunning) {
+                    statusMessage = `🚀 Auto-Pilot Active (${categoryNames[activeCategory]})`;
+                    if (!timerId) processQueue();
+                } else {
+                    statusMessage = "✔️ WhatsApp Connected! Ready to send.";
+                }
             } else if (connection === 'close') {
                 isConnected = false;
                 const statusCode = lastDisconnect?.error?.output?.statusCode;
                 
                 if (sock?.authState?.creds?.registered && statusCode !== DisconnectReason.loggedOut) {
-                    statusMessage = "🔄 Reconnecting to WhatsApp...";
                     setTimeout(() => connectToWhatsApp(false), 5000);
                 } else {
+                    isRunning = false;
+                    saveData();
                     statusMessage = "📲 Not Connected. Click 'Get New QR / Reconnect WhatsApp' below.";
                 }
             }
@@ -150,7 +202,6 @@ async function connectToWhatsApp(shouldPair = false) {
 
         sock.ev.on('creds.update', saveCreds);
     } catch (err) {
-        statusMessage = "⚠️ Connection resetting...";
         setTimeout(() => connectToWhatsApp(false), 5000);
     }
 }
@@ -158,9 +209,18 @@ async function connectToWhatsApp(shouldPair = false) {
 connectToWhatsApp(true);
 
 app.get('/', (req, res) => {
+    checkDailyReset();
     if (!storesQueues[activeCategory]) activeCategory = 'girls';
     const currentQueue = storesQueues[activeCategory] || [];
     const currentMsg = msgTemplates[activeCategory] || '';
+
+    let timerText = "";
+    if (isRunning && nextSendTime) {
+        const diffMin = Math.max(1, Math.ceil((nextSendTime - Date.now()) / 60000));
+        timerText = `<br><span style="color:#38bdf8;">⏱️ Auto-Pilot <b>ON</b> (Next message in ~${diffMin} min)</span>`;
+    } else if (isRunning) {
+        timerText = `<br><span style="color:#38bdf8;">🔄 Auto-Pilot <b>ON</b> (Will run automatically daily until Stopped)</span>`;
+    }
 
     res.send(`
     <!DOCTYPE html>
@@ -206,15 +266,16 @@ app.get('/', (req, res) => {
                 <span>${isConnected ? '🟢 Connected' : '🔴 Disconnected'}</span>
             </div>
             <div class="status-box">
-                <b style="color: #fbbf24; font-size: 16px;">${statusMessage}</b><br>
-                <small style="color: #00a870;">Active Category: <b>${categoryNames[activeCategory]}</b></small>
+                <b style="color: #fbbf24; font-size: 16px;">${statusMessage}</b>
+                ${timerText}<br>
+                <small style="color: #00a870;">Category: <b>${categoryNames[activeCategory]}</b> | 🛡️ 24/7 Anti-Sleep: <b>ON</b></small>
             </div>
             <div class="sent-counter">
                 Sent Today: ${sentToday} / ${limitPerDay}
             </div>
 
             <form action="/start" method="POST">
-                <button type="submit" class="btn btn-start">▶ START DISPATCHER</button>
+                <button type="submit" class="btn btn-start">▶ START DISPATCHER (24/7 Auto)</button>
             </form>
             <form action="/stop" method="POST">
                 <button type="submit" class="btn btn-stop">⏹ STOP DISPATCHER</button>
@@ -282,8 +343,8 @@ app.get('/', (req, res) => {
             </form>
         </div>
 
-        <!-- Card 4: Add Stores (Smart Parser) -->
-        <div class="card" id="queue-section">
+        <!-- Card 4: Add Stores -->
+        <div class="card">
             <h2>➕ Add Stores (${categoryNames[activeCategory]})</h2>
             <form action="/add" method="POST">
                 <textarea name="stores" rows="5" placeholder="Helly Fashion Surat, 919925891081&#10;Shree Boutique Rajkot, 919737011811"></textarea>
@@ -299,7 +360,7 @@ app.get('/', (req, res) => {
             </form>
             <div>
                 ${currentQueue.length === 0 ? '<p style="color:#64748b;">Queue is empty. Paste stores above and click Add Stores!</p>' : ''}
-                ${currentQueue.map((s, i) => `<div class="queue-item">${i + 1}. ${s.name} (${s.phone}) - <b style="color:${s.status === 'Sent' ? '#00a870' : (s.status === 'Failed' ? '#ef4444' : '#fbbf24')}">${s.status}</b></div>`).join('')}
+                ${currentQueue.map((s, i) => `<div class="queue-item">${i + 1}. ${s.name} (${s.phone}) - <b style="color:${s.status === 'Sent' ? '#00a870' : (s.status === 'Failed' || s.status === 'Not on WhatsApp' ? '#ef4444' : '#fbbf24')}">${s.status}</b></div>`).join('')}
             </div>
         </div>
 
@@ -319,6 +380,7 @@ app.post('/switch', (req, res) => {
 });
 
 app.post('/start', async (req, res) => {
+    checkDailyReset();
     if (!isConnected) {
         statusMessage = "❌ Cannot start: WhatsApp not connected! Click 'Get New QR / Reconnect' first.";
         return res.redirect('/');
@@ -328,34 +390,46 @@ app.post('/start', async (req, res) => {
         statusMessage = `⚠️ No pending stores in ${categoryNames[activeCategory]}! Add stores first.`;
         return res.redirect('/');
     }
-    if (!isRunning) {
-        isRunning = true;
-        statusMessage = `🚀 Dispatcher Started for ${categoryNames[activeCategory]}! Sending 1st message now...`;
-        processQueue();
-    }
+
+    if (timerId) clearTimeout(timerId);
+    timerId = null;
+    isRunning = true;
+    saveData();
+    await processQueue();
     res.redirect('/');
 });
 
 app.post('/stop', (req, res) => {
     isRunning = false;
+    nextSendTime = null;
     if (timerId) clearTimeout(timerId);
-    statusMessage = "🛑 Dispatcher Stopped.";
+    timerId = null;
+    statusMessage = "🛑 Dispatcher Stopped by User.";
+    saveData();
     res.redirect('/');
 });
 
 app.post('/reset', (req, res) => {
     sentToday = 0;
-    statusMessage = "🔄 Today's counter reset to 0.";
+    lastResetDate = getISTDate();
+    statusMessage = "🔄 Today's counter reset to 0!";
     saveData();
+    if (isRunning && isConnected) {
+        if (timerId) clearTimeout(timerId);
+        processQueue();
+    }
     res.redirect('/');
 });
 
 app.post('/reconnect', async (req, res) => {
     try {
         if (timerId) clearTimeout(timerId);
+        timerId = null;
         isRunning = false;
+        nextSendTime = null;
         isConnected = false;
         hasRequestedCode = false;
+        saveData();
         try { if (sock) sock.end(); } catch (e) {}
         if (fs.existsSync('auth_info_baileys')) {
             fs.rmSync('auth_info_baileys', { recursive: true, force: true });
@@ -367,18 +441,19 @@ app.post('/reconnect', async (req, res) => {
 });
 
 app.post('/save', (req, res) => {
-    limitPerDay = parseInt(req.body.limitPerDay) || 15;
-    minDelay = parseInt(req.body.minDelay) || 5;
-    maxDelay = parseInt(req.body.maxDelay) || 8;
+    limitPerDay = parseInt(req.body.limitPerDay) || 12;
+    minDelay = parseInt(req.body.minDelay) || 110;
+    maxDelay = parseInt(req.body.maxDelay) || 130;
     if (req.body.msgTemplate) {
         msgTemplates[activeCategory] = req.body.msgTemplate;
     }
-    statusMessage = `💾 Settings Saved for ${categoryNames[activeCategory]}!`;
+    if (!isRunning) {
+        statusMessage = `💾 Settings Saved for ${categoryNames[activeCategory]}!`;
+    }
     saveData();
     res.redirect('/');
 });
 
-// SMART STORE PARSER: Works with comma, tab, space, CSV rows, or multi-comma names!
 app.post('/add', (req, res) => {
     const rawInput = req.body.stores || '';
     const lines = rawInput.split(/\r?\n/);
@@ -391,29 +466,24 @@ app.post('/add', (req, res) => {
     lines.forEach(line => {
         const trimmed = line.trim();
         if (!trimmed) return;
-        // Skip CSV Header if accidentally pasted
         if (/^store_name|^name\s*,/i.test(trimmed)) return;
 
-        // Find 10 to 12 digit Indian phone number anywhere in the line
         const phoneMatch = trimmed.match(/(?:(?:\+|00)?91[\s\-]*)?([6-9]\d{4}[\s\-]*\d{5})/);
         if (phoneMatch) {
             const digits10 = phoneMatch[1].replace(/\D/g, '');
             const cleanPhone = '91' + digits10;
 
-            // Everything before the phone number (or first comma) is the Store Name
             let namePart = trimmed.substring(0, phoneMatch.index)
                 .replace(/[,;\t|]+$/, '')
                 .replace(/^["']|["']$/g, '')
                 .trim();
 
-            // If CSV row has extra columns before phone (e.g. store_name,category,followers,,phone)
             if (namePart.includes(',')) {
                 namePart = namePart.split(',')[0].trim();
             }
 
             if (!namePart) namePart = "Store";
 
-            // Avoid duplicate numbers in the same category queue
             const exists = storesQueues[activeCategory].some(s => s.phone === cleanPhone);
             if (!exists) {
                 storesQueues[activeCategory].push({
@@ -440,13 +510,18 @@ app.post('/remove-sent', (req, res) => {
     res.redirect('/');
 });
 
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
 async function processQueue() {
+    checkDailyReset();
     if (!isRunning || !isConnected) return;
 
+    // 24/7 Auto-Pilot: Daily limit puri thay to STOP nahi thay, midnight reset ni raah jose!
     if (sentToday >= limitPerDay) {
-        isRunning = false;
-        statusMessage = `🎯 Daily limit reached (${sentToday}/${limitPerDay}). Dispatcher stopped.`;
+        nextSendTime = null;
+        statusMessage = `🎯 Daily limit (${sentToday}/${limitPerDay}) done! Auto-resuming at 12:00 AM IST...`;
         saveData();
+        timerId = setTimeout(processQueue, 15 * 60 * 1000); // Dar 15 min e midnight check karse
         return;
     }
 
@@ -455,33 +530,58 @@ async function processQueue() {
     
     if (!pendingStore) {
         isRunning = false;
+        nextSendTime = null;
         statusMessage = `✅ All pending stores in ${categoryNames[activeCategory]} completed!`;
         saveData();
         return;
     }
 
     try {
-        const jid = `${pendingStore.phone}@s.whatsapp.net`;
+        const [waCheck] = await sock.onWhatsApp(pendingStore.phone);
+        if (!waCheck || !waCheck.exists) {
+            pendingStore.status = 'Not on WhatsApp';
+            saveData();
+            statusMessage = `⚠️ ${pendingStore.name} is not on WhatsApp. Skipping to next in 5 sec...`;
+            if (isRunning) timerId = setTimeout(processQueue, 5000);
+            return;
+        }
+
+        const jid = waCheck.jid;
+
+        try {
+            await sock.presenceSubscribe(jid);
+            await sleep(800);
+            await sock.sendPresenceUpdate('composing', jid);
+            await sleep(1500);
+            await sock.sendPresenceUpdate('paused', jid);
+        } catch (e) {}
+
         const personalizedMsg = msgTemplates[activeCategory].replace(/{storeName}/g, pendingStore.name);
-        
         await sock.sendMessage(jid, { text: personalizedMsg });
+
         pendingStore.status = 'Sent';
         sentToday++;
         saveData();
         
+        if (sentToday >= limitPerDay) {
+            nextSendTime = null;
+            statusMessage = `✅ Sent to ${pendingStore.name}. 🎯 Daily limit (${sentToday}/${limitPerDay}) done! Auto-resuming at 12:00 AM IST...`;
+            timerId = setTimeout(processQueue, 15 * 60 * 1000);
+            return;
+        }
+
         const delayMinutes = Math.floor(Math.random() * (maxDelay - minDelay + 1)) + minDelay;
-        statusMessage = `✅ Sent to ${pendingStore.name}. Next in ${delayMinutes} min...`;
+        nextSendTime = Date.now() + (delayMinutes * 60 * 1000);
+        statusMessage = `✅ Sent to ${pendingStore.name}. Next message in ${delayMinutes} min...`;
         console.log(`[${activeCategory.toUpperCase()}] Sent to ${pendingStore.name} (${pendingStore.phone}). Next in ${delayMinutes}m`);
 
-        if (isRunning && sentToday < limitPerDay) {
+        if (isRunning) {
             timerId = setTimeout(processQueue, delayMinutes * 60 * 1000);
-        } else if (sentToday >= limitPerDay) {
-            isRunning = false;
-            statusMessage = `🎯 Daily limit reached (${sentToday}/${limitPerDay}).`;
         }
     } catch (err) {
         pendingStore.status = 'Failed';
         saveData();
+        nextSendTime = Date.now() + 60000;
         statusMessage = `❌ Failed to send to ${pendingStore.name}. Trying next in 1 min...`;
         if (isRunning) {
             timerId = setTimeout(processQueue, 60 * 1000);
