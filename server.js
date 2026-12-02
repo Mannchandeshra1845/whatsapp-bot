@@ -2,9 +2,9 @@ const express = require('express');
 const {
     makeWASocket,
     useMultiFileAuthState,
-    Browsers,
     DisconnectReason,
-    makeCacheableSignalKeyStore
+    makeCacheableSignalKeyStore,
+    fetchLatestBaileysVersion
 } = require('@whiskeysockets/baileys');
 const pino = require('pino');
 const fs = require('fs');
@@ -210,7 +210,7 @@ setInterval(() => {
 
 app.get('/ping', (req, res) => res.status(200).send('OK'));
 
-// ================= SOCKET MANAGEMENT ================= //
+// ================= SOCKET & PAIRING CODE ENGINE ================= //
 function safeCloseSocket() {
     if (sock) {
         try { sock.ev.removeAllListeners('connection.update'); } catch (e) {}
@@ -231,45 +231,73 @@ function scheduleNext(ms) {
     }, ms);
 }
 
+async function requestFreshPairingCode() {
+    if (hasRequestedCode || !sock || sock.authState?.creds?.registered) return;
+    hasRequestedCode = true;
+    try {
+        const cleanNumber = MY_NUMBER.replace(/[^0-9]/g, '');
+        const rawCode = await sock.requestPairingCode(cleanNumber);
+        const formattedCode = rawCode ? (rawCode.match(/.{1,4}/g)?.join('-') || rawCode) : rawCode;
+        statusMessage = `📲 TARO PAIRING CODE (+${cleanNumber}): ${formattedCode}`;
+        console.log(`\n========================================`);
+        console.log(`🔥 PAIRING CODE FOR +${cleanNumber}: ${formattedCode}`);
+        console.log(`========================================\n`);
+    } catch (err) {
+        hasRequestedCode = false;
+        statusMessage = `⚠️ Pairing Code Error: ${err.message}. Click 'Reconnect' again.`;
+        console.log('Pairing Code Error:', err.message);
+    }
+}
+
 async function connectToWhatsApp(shouldPair = false) {
     try {
         safeCloseSocket();
         const { state, saveCreds } = await useMultiFileAuthState('auth_info_baileys');
 
-        sock = makeWASocket({
+        let waVersion;
+        try {
+            const latest = await fetchLatestBaileysVersion();
+            waVersion = latest.version;
+            console.log(`Using WhatsApp Web v${waVersion.join('.')}`);
+        } catch (e) {
+            console.log('Using default Baileys WA version.');
+        }
+
+        const socketConfig = {
             auth: {
                 creds: state.creds,
                 keys: makeCacheableSignalKeyStore(state.keys, logger)
             },
             printQRInTerminal: false,
             logger: logger,
-            browser: Browsers.ubuntu('Chrome'),
+            browser: ['Ubuntu', 'Chrome', '20.0.04'],
             connectTimeoutMs: 60000,
             keepAliveIntervalMs: 25000,
             emitOwnEvents: false,
             markOnlineOnConnect: false,
             syncFullHistory: false,
             generateHighQualityLinkPreview: false
-        });
+        };
+
+        if (waVersion) {
+            socketConfig.version = waVersion;
+        }
+
+        sock = makeWASocket(socketConfig);
+
+        // Pairing Code fix: QR ni raah joya vagar 3 sec ma direct code request karo
+        if (shouldPair && !state.creds.registered) {
+            statusMessage = `⏳ Generating Pairing Code for +${MY_NUMBER}... Refresh in 5 sec!`;
+            setTimeout(() => {
+                requestFreshPairingCode();
+            }, 3000);
+        }
 
         sock.ev.on('connection.update', async (update) => {
             const { connection, lastDisconnect, qr } = update;
 
-            if (qr && !sock?.authState?.creds?.registered && shouldPair && !hasRequestedCode) {
-                hasRequestedCode = true;
-                setTimeout(async () => {
-                    try {
-                        if (!sock) return;
-                        const code = await sock.requestPairingCode(MY_NUMBER);
-                        statusMessage = `📲 TARO PAIRING CODE (+${MY_NUMBER}): ${code}`;
-                        console.log(`\n========================================`);
-                        console.log(`🔥 PAIRING CODE FOR +${MY_NUMBER}: ${code}`);
-                        console.log(`========================================\n`);
-                    } catch (e) {
-                        hasRequestedCode = false;
-                        statusMessage = "⚠️ Click 'Get New QR / Reconnect WhatsApp' to get Pairing Code.";
-                    }
-                }, 2500);
+            if (qr && shouldPair && !state.creds.registered && !hasRequestedCode) {
+                requestFreshPairingCode();
             }
 
             if (connection === 'open') {
@@ -288,13 +316,20 @@ async function connectToWhatsApp(shouldPair = false) {
                 if (isManualReconnect) return;
 
                 const statusCode = lastDisconnect?.error?.output?.statusCode;
-                if (sock?.authState?.creds?.registered && statusCode !== DisconnectReason.loggedOut) {
+                if (statusCode === DisconnectReason.loggedOut) {
+                    isRunning = false;
+                    nextSendTime = null;
+                    hasRequestedCode = false;
+                    saveData();
+                    if (fs.existsSync('auth_info_baileys')) {
+                        fs.rmSync('auth_info_baileys', { recursive: true, force: true });
+                    }
+                    statusMessage = "📲 Logged out. Click 'Get New QR / Reconnect WhatsApp' below.";
+                } else if (sock?.authState?.creds?.registered) {
                     statusMessage = "🔄 Reconnecting to WhatsApp...";
                     setTimeout(() => connectToWhatsApp(false), 5000);
                 } else {
-                    isRunning = false;
-                    nextSendTime = null;
-                    saveData();
+                    hasRequestedCode = false;
                     statusMessage = "📲 Not Connected. Click 'Get New QR / Reconnect WhatsApp' below.";
                 }
             }
@@ -303,7 +338,8 @@ async function connectToWhatsApp(shouldPair = false) {
         sock.ev.on('creds.update', saveCreds);
     } catch (err) {
         console.log('Connection error, retrying in 5s:', err.message);
-        setTimeout(() => connectToWhatsApp(false), 5000);
+        statusMessage = `⚠️ Connection Error: ${err.message}. Retrying...`;
+        setTimeout(() => connectToWhatsApp(shouldPair), 5000);
     }
 }
 
@@ -373,7 +409,7 @@ app.get('/', (req, res) => {
                 <span style="font-size:13px; color:#94a3b8;">IST: ${istNow.formatted} ${inWindow ? '(☀️ Active)' : '(🌙 Sleep)'}</span>
             </div>
             <div class="status-box">
-                <b style="color: #fbbf24; font-size: 16px;">${escapeHtml(statusMessage)}</b>
+                <b style="color: #fbbf24; font-size: 17px; letter-spacing: 0.5px;">${escapeHtml(statusMessage)}</b>
                 ${timerText}<br>
                 <small style="color: #00a870;">Category: <b>${categoryNames[activeCategory]}</b> | ⏰ Window: <b>${startTime} - ${endTime}</b></small><br>
                 <small style="color: #94a3b8;">📱 Number: +${MY_NUMBER} | 🛡️ 16-Combo Anti-Spam: <b>ON</b></small>
@@ -392,7 +428,7 @@ app.get('/', (req, res) => {
                 <button type="submit" class="btn btn-reset">🔄 Reset Today Counter (0/${limitPerDay})</button>
             </form>
             <form action="/reconnect" method="POST">
-                <button type="submit" class="btn btn-reconnect">📲 Get New QR / Reconnect WhatsApp</button>
+                <button type="submit" class="btn btn-reconnect">📲 Get New Pairing Code / Reconnect WhatsApp</button>
             </form>
         </div>
 
@@ -484,7 +520,7 @@ app.post('/switch', (req, res) => {
 app.post('/start', (req, res) => {
     checkDailyReset();
     if (!isConnected) {
-        statusMessage = "❌ Cannot start: WhatsApp not connected! Click 'Get New QR / Reconnect' first.";
+        statusMessage = "❌ Cannot start: WhatsApp not connected! Click 'Get New Pairing Code / Reconnect' first.";
         return res.redirect('/');
     }
     const pendingCount = (storesQueues[activeCategory] || []).filter(s => s.status === 'Pending').length;
@@ -549,7 +585,9 @@ app.post('/reconnect', (req, res) => {
             isManualReconnect = false;
             connectToWhatsApp(true);
         }, 1000);
-    } catch (e) {}
+    } catch (e) {
+        statusMessage = `⚠️ Reconnect Error: ${e.message}`;
+    }
     res.redirect('/');
 });
 
