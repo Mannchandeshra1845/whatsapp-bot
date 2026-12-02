@@ -23,7 +23,7 @@ process.on('unhandledRejection', (err) => {
 });
 
 const DATA_FILE = './bot_data.json';
-const MY_NUMBER = "919825741228";
+const MY_NUMBER = "919825641228";
 const logger = pino({ level: 'silent' });
 
 let sock = null;
@@ -324,13 +324,13 @@ async function connectToWhatsApp(shouldPair = false) {
                     if (fs.existsSync('auth_info_baileys')) {
                         fs.rmSync('auth_info_baileys', { recursive: true, force: true });
                     }
-                    statusMessage = "📲 Logged out. Click 'Get New QR / Reconnect WhatsApp' below.";
+                    statusMessage = "📲 Logged out. Click 'Get New Pairing Code / Reconnect WhatsApp' below.";
                 } else if (sock?.authState?.creds?.registered) {
                     statusMessage = "🔄 Reconnecting to WhatsApp...";
                     setTimeout(() => connectToWhatsApp(false), 5000);
                 } else {
                     hasRequestedCode = false;
-                    statusMessage = "📲 Not Connected. Click 'Get New QR / Reconnect WhatsApp' below.";
+                    statusMessage = "📲 Not Connected. Click 'Get New Pairing Code / Reconnect WhatsApp' below.";
                 }
             }
         });
