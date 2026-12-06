@@ -65,11 +65,12 @@ function parseTimeToMinutes(timeStr, fallbackMinutes) {
 
 let lastResetDate = getISTNow().dateStr;
 let sentToday = 0;
-let limitPerDay = 5;
+let limitPerDay = 6;
 let minDelay = 45;
 let maxDelay = 70;
 let startTime = "10:30";
 let endTime = "20:00";
+let autoArchive = true;
 let activeCategory = 'jewelry';
 
 function isWithinActiveWindow() {
@@ -164,6 +165,7 @@ function loadSavedData() {
             if (typeof raw.maxDelay === 'number' && raw.maxDelay >= 5) maxDelay = Math.max(minDelay, raw.maxDelay);
             if (raw.startTime && /^\d{2}:\d{2}$/.test(raw.startTime)) startTime = raw.startTime;
             if (raw.endTime && /^\d{2}:\d{2}$/.test(raw.endTime)) endTime = raw.endTime;
+            if (typeof raw.autoArchive === 'boolean') autoArchive = raw.autoArchive;
             if (raw.activeCategory && storesQueues[raw.activeCategory]) activeCategory = raw.activeCategory;
             if (typeof raw.sentToday === 'number') sentToday = raw.sentToday;
             if (raw.lastResetDate) lastResetDate = raw.lastResetDate;
@@ -184,6 +186,7 @@ function saveData() {
             maxDelay,
             startTime,
             endTime,
+            autoArchive,
             activeCategory,
             sentToday,
             lastResetDate,
@@ -313,10 +316,10 @@ async function connectToWhatsApp() {
                     sock?.authState?.creds?.registered ||
                     Boolean(sock?.authState?.creds?.me)
                 ) {
-                    statusMessage = "🔄 Completing connection... Refresh in 5 sec!";
+                    statusMessage = "🔄 Reconnecting to WhatsApp...";
                     setTimeout(() => connectToWhatsApp(), 2000);
                 } else {
-                    statusMessage = "🔄 Refreshing QR Code...";
+                    statusMessage = "🔄 Refreshing connection...";
                     setTimeout(() => connectToWhatsApp(), 3000);
                 }
             }
@@ -392,6 +395,8 @@ app.get('/', (req, res) => {
             .time-row { display: flex; gap: 12px; }
             .time-col { flex: 1; }
             .info-pill { background-color: #142e26; border: 1px solid #00a870; color: #a7f3d0; padding: 10px 12px; border-radius: 8px; font-size: 13px; margin-bottom: 16px; line-height: 1.5; }
+            .check-row { display: flex; align-items: center; gap: 10px; background: #1c2733; border: 1px solid #2e3d4f; padding: 12px; border-radius: 8px; margin-bottom: 16px; cursor: pointer; }
+            .check-row input { width: 20px; height: 20px; accent-color: #00a870; margin: 0; }
 
             label { display: block; margin-bottom: 8px; font-size: 15px; color: #e2e8f0; }
             input[type="number"], input[type="time"], textarea { width: 100%; background-color: #1c2733; border: 1px solid #2e3d4f; color: #ffffff; padding: 12px; border-radius: 8px; font-size: 15px; box-sizing: border-box; margin-bottom: 16px; font-family: inherit; }
@@ -415,7 +420,7 @@ app.get('/', (req, res) => {
                 <b style="color: #fbbf24; font-size: 16px; letter-spacing: 0.4px;">${escapeHtml(statusMessage)}</b>
                 ${timerText}<br>
                 <small style="color: #00a870;">Category: <b>${categoryNames[activeCategory]}</b> | ⏰ Window: <b>${startTime} - ${endTime}</b></small><br>
-                <small style="color: #94a3b8;">📱 Number: +${MY_NUMBER} | 🛡️ 16-Combo Anti-Spam: <b>ON</b></small>
+                <small style="color: #94a3b8;">📱 +${MY_NUMBER} | 📥 Auto-Archive: <b>${autoArchive ? 'ON' : 'OFF'}</b> | 🛡️ 16-Combo: <b>ON</b></small>
             </div>
             <div class="sent-counter">
                 Sent Today: ${sentToday} / ${limitPerDay}
@@ -458,7 +463,7 @@ app.get('/', (req, res) => {
         <div class="card">
             <h2>⚙️ Settings (${categoryNames[activeCategory]})</h2>
             <div class="info-pill">
-                ✨ <b>Safe 2-Part Message Engine ON:</b> Har store ko 4×4 = <b>16 alag-alag natural combinations</b> (Msg 1 + 4–7s typing gap + Msg 2) automatic jayenge.
+                ✨ <b>Safe 2-Part Engine + Auto-Archive:</b> Har store ko Msg 1 + Msg 2 (Auto-Retry sathe) jay che, ane 2 sec pachi chat automatic <b>Archived</b> ma chali jay che.
             </div>
             <form action="/save" method="POST">
                 <label>Limit/Day:</label>
@@ -485,6 +490,11 @@ app.get('/', (req, res) => {
                         <input type="time" name="endTime" value="${endTime}" required>
                     </div>
                 </div>
+
+                <label class="check-row">
+                    <input type="checkbox" name="autoArchive" value="1" ${autoArchive ? 'checked' : ''}>
+                    <span>📥 <b>Auto-Archive Chat</b> (Send thaya pachi main screen thi hide karo)</span>
+                </label>
 
                 <button type="submit" class="btn btn-start">💾 Save Settings</button>
             </form>
@@ -624,10 +634,12 @@ app.post('/save', (req, res) => {
     if (req.body.startTime && /^\d{2}:\d{2}$/.test(req.body.startTime)) startTime = req.body.startTime;
     if (req.body.endTime && /^\d{2}:\d{2}$/.test(req.body.endTime)) endTime = req.body.endTime;
 
+    autoArchive = req.body.autoArchive === '1';
+
     saveData();
 
     if (!isRunning) {
-        statusMessage = `💾 Settings Saved! (Window: ${startTime} - ${endTime} IST)`;
+        statusMessage = `💾 Settings Saved! (Window: ${startTime} - ${endTime} IST | Auto-Archive: ${autoArchive ? 'ON' : 'OFF'})`;
     } else if (isConnected && !isProcessing && !nextSendTime) {
         scheduleNext(1000);
     }
@@ -680,7 +692,7 @@ app.post('/remove-sent', (req, res) => {
     res.redirect('/');
 });
 
-// ================= MESSAGE ENGINE ================= //
+// ================= MESSAGE & AUTO-ARCHIVE ENGINE ================= //
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function buildTwoPartMessage(category, storeName) {
@@ -699,9 +711,62 @@ function buildTwoPartMessage(category, storeName) {
     return { msg1, msg2 };
 }
 
+// Auto-Retry helper so Msg 1 & Msg 2 never drop on minor socket hiccups
+async function sendTextWithRetry(jid, text, maxAttempts = 3) {
+    let lastError = null;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        try {
+            if (!sock || !isConnected) {
+                throw new Error('WhatsApp socket disconnected');
+            }
+            const sent = await sock.sendMessage(jid, { text });
+            if (sent && sent.key) return sent;
+            return sent;
+        } catch (err) {
+            lastError = err;
+            console.log(`Send attempt ${attempt} failed for ${jid}:`, err.message);
+            if (attempt < maxAttempts) {
+                await sleep(2500);
+            }
+        }
+    }
+    throw lastError || new Error('Failed to send message');
+}
+
+// Safe Auto-Archive helper (tries twice, never crashes queue)
+async function archiveChatSafely(jid, lastSentMsg) {
+    if (!autoArchive || !sock || !isConnected || !lastSentMsg?.key) return false;
+
+    const ts = Number(lastSentMsg.messageTimestamp) || Math.floor(Date.now() / 1000);
+    const payload = {
+        archive: true,
+        lastMessages: [
+            {
+                key: lastSentMsg.key,
+                messageTimestamp: ts
+            }
+        ]
+    };
+
+    for (let attempt = 1; attempt <= 2; attempt++) {
+        try {
+            await sleep(attempt === 1 ? 2000 : 3000);
+            if (!sock || !isConnected) return false;
+            await sock.chatModify(payload, jid);
+            console.log(`📥 Auto-Archived chat: ${jid}`);
+            return true;
+        } catch (err) {
+            console.log(`Archive attempt ${attempt} skipped for ${jid}:`, err.message);
+        }
+    }
+    return false;
+}
+
 async function processQueue() {
     if (isProcessing) return;
     isProcessing = true;
+
+    let currentStore = null;
 
     try {
         checkDailyReset();
@@ -726,9 +791,9 @@ async function processQueue() {
         }
 
         const currentQueue = storesQueues[activeCategory] || [];
-        const pendingStore = currentQueue.find(s => s.status === 'Pending');
+        currentStore = currentQueue.find(s => s.status === 'Pending');
 
-        if (!pendingStore) {
+        if (!currentStore) {
             isRunning = false;
             nextSendTime = null;
             statusMessage = `✅ All pending stores in ${categoryNames[activeCategory]} completed!`;
@@ -736,50 +801,59 @@ async function processQueue() {
             return;
         }
 
-        const waResult = await sock.onWhatsApp(`${pendingStore.phone}@s.whatsapp.net`);
+        const waResult = await sock.onWhatsApp(`${currentStore.phone}@s.whatsapp.net`);
         const waCheck = Array.isArray(waResult) ? waResult[0] : null;
 
         if (!waCheck || !waCheck.exists) {
-            pendingStore.status = 'Not on WhatsApp';
+            currentStore.status = 'Not on WhatsApp';
             saveData();
-            statusMessage = `⚠️ ${pendingStore.name} is not on WhatsApp. Skipping in 5 sec...`;
+            statusMessage = `⚠️ ${currentStore.name} is not on WhatsApp. Skipping in 5 sec...`;
             if (isRunning) scheduleNext(5000);
             return;
         }
 
         const jid = waCheck.jid;
-        const { msg1, msg2 } = buildTwoPartMessage(activeCategory, pendingStore.name);
+        const { msg1, msg2 } = buildTwoPartMessage(activeCategory, currentStore.name);
 
-        // Part 1: Natural typing + Send Msg 1
+        // Part 1: Natural typing + Send Msg 1 (with retry)
         try {
             await sock.presenceSubscribe(jid);
+            await sleep(800);
+            await sock.sendPresenceUpdate('composing', jid);
+            await sleep(2200 + Math.floor(Math.random() * 1300));
+            await sock.sendPresenceUpdate('paused', jid);
+        } catch (e) {}
+
+        if (!isRunning || !isConnected || !sock) return;
+        const sentMsg1 = await sendTextWithRetry(jid, msg1, 3);
+
+        // Part 2: Natural Gap (3.5-5.5 sec) + Typing + Send Msg 2
+        // Note: Ek vaar Msg 1 gayo pachi STOP dabavai jay to pan Msg 2 puro moklse jethi adhuro msg na jay
+        try {
             await sleep(1000);
             await sock.sendPresenceUpdate('composing', jid);
-            await sleep(2500 + Math.floor(Math.random() * 1500));
+            await sleep(2500 + Math.floor(Math.random() * 2000));
             await sock.sendPresenceUpdate('paused', jid);
         } catch (e) {}
 
-        if (!isRunning || !isConnected || !sock) return;
-        await sock.sendMessage(jid, { text: msg1 });
+        const sentMsg2 = await sendTextWithRetry(jid, msg2, 3);
 
-        // Part 2: Natural Gap (4-7 sec) + Typing + Send Msg 2
-        try {
-            await sleep(1200);
-            await sock.sendPresenceUpdate('composing', jid);
-            await sleep(3000 + Math.floor(Math.random() * 3000));
-            await sock.sendPresenceUpdate('paused', jid);
-        } catch (e) {}
+        // Step 3: Auto-Archive chat from Dada's main screen
+        const archived = await archiveChatSafely(jid, sentMsg2 || sentMsg1);
 
-        if (!isRunning || !isConnected || !sock) return;
-        await sock.sendMessage(jid, { text: msg2 });
-
-        pendingStore.status = 'Sent';
+        currentStore.status = 'Sent';
         sentToday++;
         saveData();
 
+        if (!isRunning) {
+            nextSendTime = null;
+            statusMessage = `🛑 Stopped after completing both messages to ${currentStore.name}.`;
+            return;
+        }
+
         if (sentToday >= limitPerDay) {
             nextSendTime = null;
-            statusMessage = `✅ Sent to ${pendingStore.name}. 🎯 Daily limit (${sentToday}/${limitPerDay}) done! Auto-resuming tomorrow at ${startTime} IST...`;
+            statusMessage = `✅ Sent to ${currentStore.name}${archived ? ' (📥 Archived)' : ''}. 🎯 Daily limit (${sentToday}/${limitPerDay}) done!`;
             scheduleNext(10 * 60 * 1000);
             return;
         }
@@ -787,20 +861,18 @@ async function processQueue() {
         const safeMax = Math.max(minDelay, maxDelay);
         const delayMinutes = Math.floor(Math.random() * (safeMax - minDelay + 1)) + minDelay;
         nextSendTime = Date.now() + (delayMinutes * 60 * 1000);
-        statusMessage = `✅ Sent 2-part msg to ${pendingStore.name}. Next in ${delayMinutes} min...`;
-        console.log(`[${activeCategory.toUpperCase()}] Sent to ${pendingStore.name} (${pendingStore.phone}). Next in ${delayMinutes}m`);
+        statusMessage = `✅ Sent 2-part msg to ${currentStore.name}${archived ? ' (📥 Archived)' : ''}. Next in ${delayMinutes} min...`;
+        console.log(`[${activeCategory.toUpperCase()}] Sent both msgs to ${currentStore.name} (${currentStore.phone}) | Archived: ${archived} | Next in ${delayMinutes}m`);
 
         if (isRunning) {
             scheduleNext(delayMinutes * 60 * 1000);
         }
     } catch (err) {
         console.log('Send Error:', err.message);
-        const currentQueue = storesQueues[activeCategory] || [];
-        const failedStore = currentQueue.find(s => s.status === 'Pending');
-        if (failedStore) {
-            failedStore.status = 'Failed';
+        if (currentStore && currentStore.status === 'Pending') {
+            currentStore.status = 'Failed';
             saveData();
-            statusMessage = `❌ Failed for ${failedStore.name}. Trying next in 1 min...`;
+            statusMessage = `❌ Failed for ${currentStore.name}. Trying next in 1 min...`;
         }
         nextSendTime = Date.now() + 60000;
         if (isRunning) {
