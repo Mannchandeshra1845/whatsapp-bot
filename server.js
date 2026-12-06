@@ -11,7 +11,6 @@ const {
     Browsers,
     DisconnectReason,
     makeCacheableSignalKeyStore,
-    fetchLatestBaileysVersion,
     fetchLatestWaWebVersion
 } = baileys;
 
@@ -233,6 +232,67 @@ app.get('/qr-status', (req, res) => {
     });
 });
 
+// ================= PERMANENT LIVE WA VERSION FETCHER (405 FIX) ================= //
+function fetchLiveWaVersionFromSwJs() {
+    return new Promise((resolve) => {
+        const req = https.get(
+            'https://web.whatsapp.com/sw.js',
+            {
+                headers: {
+                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+                    'Accept': '*/*'
+                },
+                timeout: 10000
+            },
+            (res) => {
+                if (res.statusCode !== 200) {
+                    res.resume();
+                    return resolve(null);
+                }
+                let body = '';
+                res.on('data', (chunk) => { body += chunk; });
+                res.on('end', () => {
+                    const match = body.match(/\\?"client_revision\\?":\s*(\d+)/);
+                    if (match && match[1]) {
+                        return resolve([2, 3000, Number(match[1])]);
+                    }
+                    resolve(null);
+                });
+            }
+        );
+        req.on('error', () => resolve(null));
+        req.on('timeout', () => {
+            req.destroy();
+            resolve(null);
+        });
+    });
+}
+
+async function getLatestWAVersionSafe() {
+    // 1. Live client_revision direct Meta na web.whatsapp.com/sw.js mathi
+    const liveSwVersion = await fetchLiveWaVersionFromSwJs();
+    if (liveSwVersion) {
+        console.log(`Live WA Web (sw.js): v${liveSwVersion.join('.')}`);
+        return liveSwVersion;
+    }
+
+    // 2. Baileys fetchLatestWaWebVersion (fakta isLatest === true hoy to j)
+    try {
+        if (typeof fetchLatestWaWebVersion === 'function') {
+            const res = await fetchLatestWaWebVersion({});
+            if (res && res.isLatest && Array.isArray(res.version)) {
+                console.log(`Live WA Web (Baileys): v${res.version.join('.')}`);
+                return res.version;
+            }
+        }
+    } catch (e) {}
+
+    // 3. Verified current fallback (stale 1043857760 avoid karva)
+    const fallback = [2, 3000, 1056109635];
+    console.log(`Fallback WA Web: v${fallback.join('.')}`);
+    return fallback;
+}
+
 // ================= CLEAN SOCKET & TIMER MANAGEMENT ================= //
 function clearConnectionTimers() {
     if (reconnectTimerId) {
@@ -282,24 +342,6 @@ function scheduleNextQueue(ms) {
     }, ms);
 }
 
-async function getLatestWAVersionSafe() {
-    try {
-        if (typeof fetchLatestWaWebVersion === 'function') {
-            const res = await fetchLatestWaWebVersion({});
-            if (res && Array.isArray(res.version)) return res.version;
-        }
-    } catch (e) {}
-
-    try {
-        if (typeof fetchLatestBaileysVersion === 'function') {
-            const res = await fetchLatestBaileysVersion();
-            if (res && Array.isArray(res.version)) return res.version;
-        }
-    } catch (e) {}
-
-    return undefined;
-}
-
 async function connectToWhatsApp(mode = 'qr') {
     try {
         connectMode = mode;
@@ -308,19 +350,17 @@ async function connectToWhatsApp(mode = 'qr') {
 
         const { state, saveCreds } = await useMultiFileAuthState('auth_info_baileys');
         const waVersion = await getLatestWAVersionSafe();
-        if (waVersion) {
-            console.log(`Using WhatsApp Web v${waVersion.join('.')}`);
-        }
 
-        const browserTuple = (Browsers && typeof Browsers.ubuntu === 'function')
-            ? Browsers.ubuntu('Chrome')
-            : ['Ubuntu', 'Chrome', '20.0.04'];
+        const browserTuple = mode === 'pair'
+            ? ((Browsers && typeof Browsers.ubuntu === 'function') ? Browsers.ubuntu('Chrome') : ['Ubuntu', 'Chrome', '20.0.04'])
+            : ((Browsers && typeof Browsers.macOS === 'function') ? Browsers.macOS('Chrome') : ['Mac OS', 'Chrome', '121.0.0']);
 
-        const socketConfig = {
+        sock = makeWASocket({
             auth: {
                 creds: state.creds,
                 keys: makeCacheableSignalKeyStore(state.keys, logger)
             },
+            version: waVersion,
             printQRInTerminal: false,
             logger: logger,
             browser: browserTuple,
@@ -330,13 +370,7 @@ async function connectToWhatsApp(mode = 'qr') {
             markOnlineOnConnect: false,
             syncFullHistory: false,
             generateHighQualityLinkPreview: false
-        };
-
-        if (waVersion) {
-            socketConfig.version = waVersion;
-        }
-
-        sock = makeWASocket(socketConfig);
+        });
 
         if (mode === 'pair' && !state.creds.registered) {
             latestQR = null;
@@ -418,10 +452,10 @@ async function connectToWhatsApp(mode = 'qr') {
 
                     if (consecutive405 <= 3) {
                         const waitSec = consecutive405 * 5;
-                        statusMessage = `⚠️ WhatsApp Handshake 405 (Try ${consecutive405}/3). Waiting ${waitSec}s...`;
+                        statusMessage = `⚠️ Handshake 405 (Try ${consecutive405}/3). Waiting ${waitSec}s...`;
                         scheduleReconnect('qr', waitSec * 1000);
                     } else {
-                        statusMessage = "❌ Error 405: Render cache clear kari ne redeploy karo, pachi 'Get Fresh QR Code' dabavo.";
+                        statusMessage = "❌ Error 405: Click 'Get Fresh QR Code' below to retry.";
                         clearConnectionTimers();
                     }
                     return;
