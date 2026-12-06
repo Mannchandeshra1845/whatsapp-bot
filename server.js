@@ -1,16 +1,19 @@
 const express = require('express');
-const {
-    makeWASocket,
-    useMultiFileAuthState,
-    Browsers,
-    DisconnectReason,
-    makeCacheableSignalKeyStore,
-    fetchLatestBaileysVersion
-} = require('@whiskeysockets/baileys');
+const baileys = require('@whiskeysockets/baileys');
 const pino = require('pino');
 const fs = require('fs');
 const http = require('http');
 const https = require('https');
+
+const makeWASocket = baileys.makeWASocket || baileys.default;
+const {
+    useMultiFileAuthState,
+    Browsers,
+    DisconnectReason,
+    makeCacheableSignalKeyStore,
+    fetchLatestBaileysVersion,
+    fetchLatestWaWebVersion
+} = baileys;
 
 const app = express();
 app.use(express.urlencoded({ extended: true, limit: '50mb', parameterLimit: 50000 }));
@@ -32,12 +35,16 @@ let isConnected = false;
 let isRunning = false;
 let isProcessing = false;
 let isManualReconnect = false;
-let connectMode = 'qr'; // 'qr' or 'pair'
+let connectMode = 'qr';
 let hasRequestedCode = false;
+let consecutive405 = 0;
 let latestQR = null;
 let latestPairCode = null;
 let statusMessage = "⏳ Starting WhatsApp engine...";
-let timerId = null;
+
+let queueTimerId = null;
+let reconnectTimerId = null;
+let pairTimerId = null;
 let nextSendTime = null;
 
 // ================= HELPER FUNCTIONS ================= //
@@ -201,12 +208,12 @@ function saveData() {
 loadSavedData();
 
 // ================= ANTI-SLEEP SELF-PING (RENDER) ================= //
-const RENDER_EXTERNAL_URL = process.env.RENDER_EXTERNAL_URL || "https://whatsapp-bot-6ig6.onrender.com";
+const RENDER_EXTERNAL_URL = process.env.RENDER_EXTERNAL_URL || "https://whatsapp-bot-8ig6.onrender.com";
 
 setInterval(() => {
     const isNewDay = checkDailyReset();
     if (isNewDay && isRunning && isConnected && !isProcessing) {
-        scheduleNext(1000);
+        scheduleNextQueue(1000);
     }
     try {
         const pingUrl = `${RENDER_EXTERNAL_URL.replace(/\/+$/, '')}/ping`;
@@ -217,7 +224,6 @@ setInterval(() => {
 
 app.get('/ping', (req, res) => res.status(200).send('OK'));
 
-// Live auto-refresh endpoint for QR & Pairing Code
 app.get('/qr-status', (req, res) => {
     res.json({
         isConnected,
@@ -227,8 +233,20 @@ app.get('/qr-status', (req, res) => {
     });
 });
 
-// ================= SOCKET & CLEAN QR / PAIRING ENGINE ================= //
+// ================= CLEAN SOCKET & TIMER MANAGEMENT ================= //
+function clearConnectionTimers() {
+    if (reconnectTimerId) {
+        clearTimeout(reconnectTimerId);
+        reconnectTimerId = null;
+    }
+    if (pairTimerId) {
+        clearTimeout(pairTimerId);
+        pairTimerId = null;
+    }
+}
+
 function safeCloseSocket() {
+    clearConnectionTimers();
     if (sock) {
         try { sock.ev.removeAllListeners('connection.update'); } catch (e) {}
         try { sock.ev.removeAllListeners('creds.update'); } catch (e) {}
@@ -245,15 +263,41 @@ function clearAuthFolder() {
     } catch (e) {}
 }
 
-function scheduleNext(ms) {
-    if (timerId) {
-        clearTimeout(timerId);
-        timerId = null;
+function scheduleReconnect(mode, delayMs) {
+    clearConnectionTimers();
+    reconnectTimerId = setTimeout(() => {
+        reconnectTimerId = null;
+        connectToWhatsApp(mode);
+    }, delayMs);
+}
+
+function scheduleNextQueue(ms) {
+    if (queueTimerId) {
+        clearTimeout(queueTimerId);
+        queueTimerId = null;
     }
-    timerId = setTimeout(() => {
-        timerId = null;
+    queueTimerId = setTimeout(() => {
+        queueTimerId = null;
         processQueue();
     }, ms);
+}
+
+async function getLatestWAVersionSafe() {
+    try {
+        if (typeof fetchLatestWaWebVersion === 'function') {
+            const res = await fetchLatestWaWebVersion({});
+            if (res && Array.isArray(res.version)) return res.version;
+        }
+    } catch (e) {}
+
+    try {
+        if (typeof fetchLatestBaileysVersion === 'function') {
+            const res = await fetchLatestBaileysVersion();
+            if (res && Array.isArray(res.version)) return res.version;
+        }
+    } catch (e) {}
+
+    return undefined;
 }
 
 async function connectToWhatsApp(mode = 'qr') {
@@ -263,15 +307,14 @@ async function connectToWhatsApp(mode = 'qr') {
         hasRequestedCode = false;
 
         const { state, saveCreds } = await useMultiFileAuthState('auth_info_baileys');
-
-        let waVersion;
-        try {
-            const latest = await fetchLatestBaileysVersion();
-            waVersion = latest.version;
+        const waVersion = await getLatestWAVersionSafe();
+        if (waVersion) {
             console.log(`Using WhatsApp Web v${waVersion.join('.')}`);
-        } catch (e) {
-            console.log('Using default Baileys WA version.');
         }
+
+        const browserTuple = (Browsers && typeof Browsers.ubuntu === 'function')
+            ? Browsers.ubuntu('Chrome')
+            : ['Ubuntu', 'Chrome', '20.0.04'];
 
         const socketConfig = {
             auth: {
@@ -280,7 +323,7 @@ async function connectToWhatsApp(mode = 'qr') {
             },
             printQRInTerminal: false,
             logger: logger,
-            browser: mode === 'pair' ? ['Ubuntu', 'Chrome', '20.0.04'] : Browsers.macOS('Chrome'),
+            browser: browserTuple,
             connectTimeoutMs: 60000,
             keepAliveIntervalMs: 25000,
             emitOwnEvents: false,
@@ -295,13 +338,14 @@ async function connectToWhatsApp(mode = 'qr') {
 
         sock = makeWASocket(socketConfig);
 
-        // Fresh Pairing Code flow (Ubuntu/Chrome, single clean request)
         if (mode === 'pair' && !state.creds.registered) {
             latestQR = null;
             latestPairCode = null;
             statusMessage = `⏳ Generating Pairing Code for +${MY_NUMBER}...`;
-            setTimeout(async () => {
-                if (hasRequestedCode || !sock || isConnected) return;
+
+            pairTimerId = setTimeout(async () => {
+                pairTimerId = null;
+                if (hasRequestedCode || !sock || isConnected || connectMode !== 'pair') return;
                 hasRequestedCode = true;
                 try {
                     const cleanNumber = MY_NUMBER.replace(/[^0-9]/g, '');
@@ -312,7 +356,7 @@ async function connectToWhatsApp(mode = 'qr') {
                     console.log(`🔥 PAIRING CODE: ${formatted}`);
                 } catch (err) {
                     hasRequestedCode = false;
-                    statusMessage = `⚠️ Pairing Code Error: ${err.message}. Use QR Code instead!`;
+                    statusMessage = `⚠️ Pairing Code Error: ${err.message}. Click 'Get Fresh QR Code'.`;
                     console.log('Pairing Error:', err.message);
                 }
             }, 3500);
@@ -322,6 +366,7 @@ async function connectToWhatsApp(mode = 'qr') {
             const { connection, lastDisconnect, qr } = update;
 
             if (qr && connectMode === 'qr') {
+                consecutive405 = 0;
                 latestQR = qr;
                 latestPairCode = null;
                 isConnected = false;
@@ -331,14 +376,16 @@ async function connectToWhatsApp(mode = 'qr') {
 
             if (connection === 'open') {
                 isConnected = true;
+                consecutive405 = 0;
                 latestQR = null;
                 latestPairCode = null;
                 isManualReconnect = false;
                 hasRequestedCode = false;
+                clearConnectionTimers();
                 console.log('✅ WhatsApp Connected Successfully!');
                 if (isRunning) {
                     statusMessage = `🚀 Auto-Pilot Active (${categoryNames[activeCategory]})`;
-                    if (!timerId && !isProcessing) scheduleNext(2000);
+                    if (!queueTimerId && !isProcessing) scheduleNextQueue(2000);
                 } else {
                     statusMessage = "✔️ WhatsApp Connected! Ready to send.";
                 }
@@ -349,30 +396,51 @@ async function connectToWhatsApp(mode = 'qr') {
                 const statusCode = lastDisconnect?.error?.output?.statusCode;
                 console.log('Connection closed. Status code:', statusCode);
 
-                if (
-                    statusCode === DisconnectReason.loggedOut ||
-                    statusCode === 401 ||
-                    statusCode === 405
-                ) {
+                if (statusCode === DisconnectReason.loggedOut || statusCode === 401) {
                     isRunning = false;
                     latestQR = null;
                     latestPairCode = null;
                     nextSendTime = null;
                     saveData();
                     clearAuthFolder();
-                    statusMessage = `🔄 Session reset (Code ${statusCode}). Generating fresh QR...`;
-                    setTimeout(() => connectToWhatsApp('qr'), 2500);
-                } else if (
+                    statusMessage = "📲 Logged out. Click 'Get Fresh QR Code' below.";
+                    return;
+                }
+
+                if (statusCode === 405) {
+                    consecutive405++;
+                    latestQR = null;
+                    latestPairCode = null;
+
+                    if (consecutive405 === 1) {
+                        clearAuthFolder();
+                    }
+
+                    if (consecutive405 <= 3) {
+                        const waitSec = consecutive405 * 5;
+                        statusMessage = `⚠️ WhatsApp Handshake 405 (Try ${consecutive405}/3). Waiting ${waitSec}s...`;
+                        scheduleReconnect('qr', waitSec * 1000);
+                    } else {
+                        statusMessage = "❌ Error 405: Render cache clear kari ne redeploy karo, pachi 'Get Fresh QR Code' dabavo.";
+                        clearConnectionTimers();
+                    }
+                    return;
+                }
+
+                if (
                     statusCode === DisconnectReason.restartRequired ||
                     statusCode === 515 ||
                     sock?.authState?.creds?.registered ||
                     Boolean(sock?.authState?.creds?.me)
                 ) {
                     statusMessage = "🔄 Completing connection...";
-                    setTimeout(() => connectToWhatsApp('qr'), 2000);
+                    scheduleReconnect('qr', 2500);
+                } else if (connectMode === 'pair' && latestPairCode) {
+                    statusMessage = `⚠️ Pairing timeout (Code ${statusCode || 'closed'}). Click 'Get Fresh Pairing Code' or use QR.`;
+                    clearConnectionTimers();
                 } else {
-                    statusMessage = `⚠️ Connection closed (Code ${statusCode || 'timeout'}). Retrying QR...`;
-                    setTimeout(() => connectToWhatsApp('qr'), 4000);
+                    statusMessage = `🔄 Reconnecting (Code ${statusCode || 'timeout'})...`;
+                    scheduleReconnect('qr', 5000);
                 }
             }
         });
@@ -380,8 +448,8 @@ async function connectToWhatsApp(mode = 'qr') {
         sock.ev.on('creds.update', saveCreds);
     } catch (err) {
         console.log('Connection error:', err.message);
-        statusMessage = `⚠️ Connection Error: ${err.message}. Retrying...`;
-        setTimeout(() => connectToWhatsApp('qr'), 5000);
+        statusMessage = `⚠️ Connection Error: ${err.message}`;
+        scheduleReconnect('qr', 6000);
     }
 }
 
@@ -610,12 +678,20 @@ app.get('/', (req, res) => {
                         if (data.latestQR !== renderedQR) {
                             renderedQR = data.latestQR;
                             qrDiv.innerHTML = '';
-                            new QRCode(qrDiv, {
-                                text: data.latestQR,
-                                width: 240,
-                                height: 240,
-                                correctLevel: QRCode.CorrectLevel.L
-                            });
+                            if (typeof QRCode !== 'undefined') {
+                                new QRCode(qrDiv, {
+                                    text: data.latestQR,
+                                    width: 240,
+                                    height: 240,
+                                    correctLevel: QRCode.CorrectLevel.L
+                                });
+                            } else {
+                                const img = document.createElement('img');
+                                img.src = 'https://api.qrserver.com/v1/create-qr-code/?size=240x240&data=' + encodeURIComponent(data.latestQR);
+                                img.style.width = '240px';
+                                img.style.height = '240px';
+                                qrDiv.appendChild(img);
+                            }
                         }
                     } else if (!data.isConnected && data.latestPairCode) {
                         qrWrap.style.display = 'none';
@@ -663,7 +739,7 @@ app.post('/start', (req, res) => {
     isRunning = true;
     saveData();
     if (!isProcessing) {
-        scheduleNext(500);
+        scheduleNextQueue(500);
     }
     res.redirect('/');
 });
@@ -671,9 +747,9 @@ app.post('/start', (req, res) => {
 app.post('/stop', (req, res) => {
     isRunning = false;
     nextSendTime = null;
-    if (timerId) {
-        clearTimeout(timerId);
-        timerId = null;
+    if (queueTimerId) {
+        clearTimeout(queueTimerId);
+        queueTimerId = null;
     }
     statusMessage = "🛑 Dispatcher Stopped by User.";
     saveData();
@@ -686,7 +762,7 @@ app.post('/reset', (req, res) => {
     statusMessage = "🔄 Today's counter reset to 0!";
     saveData();
     if (isRunning && isConnected && !isProcessing) {
-        scheduleNext(1000);
+        scheduleNextQueue(1000);
     }
     res.redirect('/');
 });
@@ -694,9 +770,10 @@ app.post('/reset', (req, res) => {
 app.post('/reconnect', (req, res) => {
     try {
         isManualReconnect = true;
-        if (timerId) {
-            clearTimeout(timerId);
-            timerId = null;
+        consecutive405 = 0;
+        if (queueTimerId) {
+            clearTimeout(queueTimerId);
+            queueTimerId = null;
         }
         isRunning = false;
         isProcessing = false;
@@ -710,10 +787,11 @@ app.post('/reconnect', (req, res) => {
         clearAuthFolder();
 
         statusMessage = "⏳ Generating Fresh QR Code... Wait 4 sec!";
-        setTimeout(() => {
+        reconnectTimerId = setTimeout(() => {
+            reconnectTimerId = null;
             isManualReconnect = false;
             connectToWhatsApp('qr');
-        }, 1000);
+        }, 1200);
     } catch (e) {
         statusMessage = `⚠️ Reconnect Error: ${e.message}`;
     }
@@ -723,9 +801,10 @@ app.post('/reconnect', (req, res) => {
 app.post('/pair-code', (req, res) => {
     try {
         isManualReconnect = true;
-        if (timerId) {
-            clearTimeout(timerId);
-            timerId = null;
+        consecutive405 = 0;
+        if (queueTimerId) {
+            clearTimeout(queueTimerId);
+            queueTimerId = null;
         }
         isRunning = false;
         isProcessing = false;
@@ -739,10 +818,11 @@ app.post('/pair-code', (req, res) => {
         clearAuthFolder();
 
         statusMessage = `⏳ Generating Fresh Pairing Code for +${MY_NUMBER}...`;
-        setTimeout(() => {
+        reconnectTimerId = setTimeout(() => {
+            reconnectTimerId = null;
             isManualReconnect = false;
             connectToWhatsApp('pair');
-        }, 1000);
+        }, 1200);
     } catch (e) {
         statusMessage = `⚠️ Pairing Code Error: ${e.message}`;
     }
@@ -768,7 +848,7 @@ app.post('/save', (req, res) => {
     if (!isRunning) {
         statusMessage = `💾 Settings Saved! (Window: ${startTime} - ${endTime} IST | Auto-Archive: ${autoArchive ? 'ON' : 'OFF'})`;
     } else if (isConnected && !isProcessing && !nextSendTime) {
-        scheduleNext(1000);
+        scheduleNextQueue(1000);
     }
     res.redirect('/');
 });
@@ -899,7 +979,7 @@ async function processQueue() {
             nextSendTime = null;
             statusMessage = `🌙 Sleep Mode: Active time (${startTime} - ${endTime} IST) bahar che. Auto-resuming at ${startTime} IST...`;
             saveData();
-            scheduleNext(5 * 60 * 1000);
+            scheduleNextQueue(5 * 60 * 1000);
             return;
         }
 
@@ -907,7 +987,7 @@ async function processQueue() {
             nextSendTime = null;
             statusMessage = `🎯 Daily limit (${sentToday}/${limitPerDay}) done! Auto-resuming tomorrow at ${startTime} IST...`;
             saveData();
-            scheduleNext(10 * 60 * 1000);
+            scheduleNextQueue(10 * 60 * 1000);
             return;
         }
 
@@ -929,7 +1009,7 @@ async function processQueue() {
             currentStore.status = 'Not on WhatsApp';
             saveData();
             statusMessage = `⚠️ ${currentStore.name} is not on WhatsApp. Skipping in 5 sec...`;
-            if (isRunning) scheduleNext(5000);
+            if (isRunning) scheduleNextQueue(5000);
             return;
         }
 
@@ -970,7 +1050,7 @@ async function processQueue() {
         if (sentToday >= limitPerDay) {
             nextSendTime = null;
             statusMessage = `✅ Sent to ${currentStore.name}${archived ? ' (📥 Archived)' : ''}. 🎯 Daily limit (${sentToday}/${limitPerDay}) done!`;
-            scheduleNext(10 * 60 * 1000);
+            scheduleNextQueue(10 * 60 * 1000);
             return;
         }
 
@@ -981,7 +1061,7 @@ async function processQueue() {
         console.log(`[${activeCategory.toUpperCase()}] Sent both msgs to ${currentStore.name} (${currentStore.phone}) | Archived: ${archived} | Next in ${delayMinutes}m`);
 
         if (isRunning) {
-            scheduleNext(delayMinutes * 60 * 1000);
+            scheduleNextQueue(delayMinutes * 60 * 1000);
         }
     } catch (err) {
         console.log('Send Error:', err.message);
@@ -992,7 +1072,7 @@ async function processQueue() {
         }
         nextSendTime = Date.now() + 60000;
         if (isRunning) {
-            scheduleNext(60 * 1000);
+            scheduleNextQueue(60 * 1000);
         }
     } finally {
         isProcessing = false;
