@@ -32,8 +32,11 @@ let isConnected = false;
 let isRunning = false;
 let isProcessing = false;
 let isManualReconnect = false;
+let connectMode = 'qr'; // 'qr' or 'pair'
+let hasRequestedCode = false;
 let latestQR = null;
-let statusMessage = "⏳ Connecting to WhatsApp...";
+let latestPairCode = null;
+let statusMessage = "⏳ Starting WhatsApp engine...";
 let timerId = null;
 let nextSendTime = null;
 
@@ -143,7 +146,7 @@ function checkDailyReset() {
         sentToday = 0;
         lastResetDate = today;
         saveData();
-        console.log(`🌅 New Day (${today})! Daily counter automatically reset to 0.`);
+        console.log(`🌅 New Day (${today})! Daily counter reset to 0.`);
         return true;
     }
     return false;
@@ -214,7 +217,17 @@ setInterval(() => {
 
 app.get('/ping', (req, res) => res.status(200).send('OK'));
 
-// ================= SOCKET & QR / PAIRING ENGINE ================= //
+// Live auto-refresh endpoint for QR & Pairing Code
+app.get('/qr-status', (req, res) => {
+    res.json({
+        isConnected,
+        latestQR,
+        latestPairCode,
+        statusMessage
+    });
+});
+
+// ================= SOCKET & CLEAN QR / PAIRING ENGINE ================= //
 function safeCloseSocket() {
     if (sock) {
         try { sock.ev.removeAllListeners('connection.update'); } catch (e) {}
@@ -222,6 +235,14 @@ function safeCloseSocket() {
         try { sock.end(undefined); } catch (e) {}
         sock = null;
     }
+}
+
+function clearAuthFolder() {
+    try {
+        if (fs.existsSync('auth_info_baileys')) {
+            fs.rmSync('auth_info_baileys', { recursive: true, force: true });
+        }
+    } catch (e) {}
 }
 
 function scheduleNext(ms) {
@@ -235,10 +256,12 @@ function scheduleNext(ms) {
     }, ms);
 }
 
-async function connectToWhatsApp() {
+async function connectToWhatsApp(mode = 'qr') {
     try {
+        connectMode = mode;
         safeCloseSocket();
-        latestQR = null;
+        hasRequestedCode = false;
+
         const { state, saveCreds } = await useMultiFileAuthState('auth_info_baileys');
 
         let waVersion;
@@ -257,7 +280,7 @@ async function connectToWhatsApp() {
             },
             printQRInTerminal: false,
             logger: logger,
-            browser: Browsers.macOS('Chrome'),
+            browser: mode === 'pair' ? ['Ubuntu', 'Chrome', '20.0.04'] : Browsers.macOS('Chrome'),
             connectTimeoutMs: 60000,
             keepAliveIntervalMs: 25000,
             emitOwnEvents: false,
@@ -272,20 +295,46 @@ async function connectToWhatsApp() {
 
         sock = makeWASocket(socketConfig);
 
+        // Fresh Pairing Code flow (Ubuntu/Chrome, single clean request)
+        if (mode === 'pair' && !state.creds.registered) {
+            latestQR = null;
+            latestPairCode = null;
+            statusMessage = `⏳ Generating Pairing Code for +${MY_NUMBER}...`;
+            setTimeout(async () => {
+                if (hasRequestedCode || !sock || isConnected) return;
+                hasRequestedCode = true;
+                try {
+                    const cleanNumber = MY_NUMBER.replace(/[^0-9]/g, '');
+                    const rawCode = await sock.requestPairingCode(cleanNumber);
+                    const formatted = rawCode ? (rawCode.match(/.{1,4}/g)?.join('-') || rawCode) : rawCode;
+                    latestPairCode = formatted;
+                    statusMessage = `📲 PAIRING CODE (+${cleanNumber}): ${formatted}`;
+                    console.log(`🔥 PAIRING CODE: ${formatted}`);
+                } catch (err) {
+                    hasRequestedCode = false;
+                    statusMessage = `⚠️ Pairing Code Error: ${err.message}. Use QR Code instead!`;
+                    console.log('Pairing Error:', err.message);
+                }
+            }, 3500);
+        }
+
         sock.ev.on('connection.update', async (update) => {
             const { connection, lastDisconnect, qr } = update;
 
-            if (qr) {
+            if (qr && connectMode === 'qr') {
                 latestQR = qr;
+                latestPairCode = null;
                 isConnected = false;
-                statusMessage = "📷 QR Code Ready! Bija phone ma aa page kholi ne scan karo.";
-                console.log('📷 New QR Code generated on dashboard!');
+                statusMessage = "📷 QR Code Ready! Bija phone ma aa screen kholi ne scan karo.";
+                console.log('📷 Fresh QR generated!');
             }
 
             if (connection === 'open') {
                 isConnected = true;
                 latestQR = null;
+                latestPairCode = null;
                 isManualReconnect = false;
+                hasRequestedCode = false;
                 console.log('✅ WhatsApp Connected Successfully!');
                 if (isRunning) {
                     statusMessage = `🚀 Auto-Pilot Active (${categoryNames[activeCategory]})`;
@@ -300,40 +349,43 @@ async function connectToWhatsApp() {
                 const statusCode = lastDisconnect?.error?.output?.statusCode;
                 console.log('Connection closed. Status code:', statusCode);
 
-                if (statusCode === DisconnectReason.loggedOut) {
+                if (
+                    statusCode === DisconnectReason.loggedOut ||
+                    statusCode === 401 ||
+                    statusCode === 405
+                ) {
                     isRunning = false;
                     latestQR = null;
+                    latestPairCode = null;
                     nextSendTime = null;
                     saveData();
-                    if (fs.existsSync('auth_info_baileys')) {
-                        fs.rmSync('auth_info_baileys', { recursive: true, force: true });
-                    }
-                    statusMessage = "📲 Logged out. Generating fresh QR Code...";
-                    setTimeout(() => connectToWhatsApp(), 2000);
+                    clearAuthFolder();
+                    statusMessage = `🔄 Session reset (Code ${statusCode}). Generating fresh QR...`;
+                    setTimeout(() => connectToWhatsApp('qr'), 2500);
                 } else if (
                     statusCode === DisconnectReason.restartRequired ||
                     statusCode === 515 ||
                     sock?.authState?.creds?.registered ||
                     Boolean(sock?.authState?.creds?.me)
                 ) {
-                    statusMessage = "🔄 Reconnecting to WhatsApp...";
-                    setTimeout(() => connectToWhatsApp(), 2000);
+                    statusMessage = "🔄 Completing connection...";
+                    setTimeout(() => connectToWhatsApp('qr'), 2000);
                 } else {
-                    statusMessage = "🔄 Refreshing connection...";
-                    setTimeout(() => connectToWhatsApp(), 3000);
+                    statusMessage = `⚠️ Connection closed (Code ${statusCode || 'timeout'}). Retrying QR...`;
+                    setTimeout(() => connectToWhatsApp('qr'), 4000);
                 }
             }
         });
 
         sock.ev.on('creds.update', saveCreds);
     } catch (err) {
-        console.log('Connection error, retrying in 5s:', err.message);
+        console.log('Connection error:', err.message);
         statusMessage = `⚠️ Connection Error: ${err.message}. Retrying...`;
-        setTimeout(() => connectToWhatsApp(), 5000);
+        setTimeout(() => connectToWhatsApp('qr'), 5000);
     }
 }
 
-connectToWhatsApp();
+connectToWhatsApp('qr');
 
 // ================= DASHBOARD ROUTES ================= //
 app.get('/', (req, res) => {
@@ -351,24 +403,13 @@ app.get('/', (req, res) => {
         timerText = `<br><span style="color:#38bdf8;">🔄 Auto-Pilot <b>ON</b> (Active Window: ${startTime} - ${endTime} IST)</span>`;
     }
 
-    const qrBlock = (!isConnected && latestQR) ? `
-        <div style="text-align:center; background:#ffffff; padding:16px; border-radius:10px; margin-bottom:16px;">
-            <img src="https://api.qrserver.com/v1/create-qr-code/?size=260x260&data=${encodeURIComponent(latestQR)}" alt="WhatsApp QR Code" style="width:240px; height:240px; max-width:100%; display:block; margin:0 auto;">
-            <div style="color:#0b1116; font-weight:bold; font-size:14px; margin-top:10px;">
-                📷 WhatsApp → Linked Devices → Link a Device → Scan QR
-            </div>
-            <div style="margin-top:8px;">
-                <a href="/" style="display:inline-block; background:#00a870; color:#fff; padding:8px 16px; border-radius:6px; text-decoration:none; font-size:13px; font-weight:bold;">🔄 Refresh QR / Status</a>
-            </div>
-        </div>
-    ` : '';
-
     res.send(`
     <!DOCTYPE html>
     <html>
     <head>
         <title>Mann's Auto-Dispatcher</title>
         <meta name="viewport" content="width=device-width, initial-scale=1">
+        <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
         <style>
             body { background-color: #0b1116; color: #ffffff; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif; margin: 0; padding: 15px; }
             .card { background-color: #131b23; border: 1px solid #222e3a; border-radius: 12px; padding: 20px; margin-bottom: 20px; }
@@ -385,6 +426,12 @@ app.get('/', (req, res) => {
             .btn-add { background-color: #00a870; border: 1px solid #00a870; color: #ffffff; margin-top: 10px; }
             .btn-remove { background-color: #131b23; border: 1px solid #ef4444; color: #ef4444; font-weight: 500; padding: 10px; margin-bottom: 15px; }
             
+            #qr-wrap { display: none; text-align: center; background: #ffffff; padding: 16px; border-radius: 10px; margin-bottom: 16px; }
+            #qrcode { display: inline-block; margin: 0 auto; }
+            #qrcode img, #qrcode canvas { margin: 0 auto; display: block; }
+            #pair-wrap { display: none; text-align: center; background: #142e26; border: 2px solid #00a870; padding: 16px; border-radius: 10px; margin-bottom: 16px; }
+            .pair-digits { font-size: 28px; font-weight: 800; letter-spacing: 3px; color: #fbbf24; margin: 8px 0; }
+
             .cat-row { display: flex; justify-content: space-between; align-items: center; background-color: #1c2733; padding: 12px 15px; border-radius: 8px; margin-bottom: 10px; border: 1px solid #2e3d4f; }
             .cat-row.active { border: 2px solid #00a870; background-color: #142e26; }
             .cat-info { font-size: 16px; font-weight: 600; }
@@ -414,10 +461,24 @@ app.get('/', (req, res) => {
                 <span style="font-size:13px; color:#94a3b8;">IST: ${istNow.formatted} ${inWindow ? '(☀️ Active)' : '(🌙 Sleep)'}</span>
             </div>
 
-            ${qrBlock}
+            <div id="qr-wrap">
+                <div id="qrcode"></div>
+                <div style="color:#0b1116; font-weight:bold; font-size:14px; margin-top:10px;">
+                    📷 WhatsApp → Linked Devices → Link a Device → Scan QR
+                </div>
+                <div style="color:#475569; font-size:12px; margin-top:4px;">
+                    (QR auto-updates every 3 sec — no need to refresh!)
+                </div>
+            </div>
+
+            <div id="pair-wrap">
+                <div style="color:#a7f3d0; font-size:14px;">📲 Pairing Code for +${MY_NUMBER}</div>
+                <div id="pair-code-val" class="pair-digits"></div>
+                <div style="color:#cbd5e1; font-size:12px;">Enter this in WhatsApp within 45 seconds</div>
+            </div>
 
             <div class="status-box">
-                <b style="color: #fbbf24; font-size: 16px; letter-spacing: 0.4px;">${escapeHtml(statusMessage)}</b>
+                <b id="live-status" style="color: #fbbf24; font-size: 16px; letter-spacing: 0.4px;">${escapeHtml(statusMessage)}</b>
                 ${timerText}<br>
                 <small style="color: #00a870;">Category: <b>${categoryNames[activeCategory]}</b> | ⏰ Window: <b>${startTime} - ${endTime}</b></small><br>
                 <small style="color: #94a3b8;">📱 +${MY_NUMBER} | 📥 Auto-Archive: <b>${autoArchive ? 'ON' : 'OFF'}</b> | 🛡️ 16-Combo: <b>ON</b></small>
@@ -436,11 +497,11 @@ app.get('/', (req, res) => {
                 <button type="submit" class="btn btn-reset">🔄 Reset Today Counter (0/${limitPerDay})</button>
             </form>
             <form action="/reconnect" method="POST">
-                <button type="submit" class="btn btn-reconnect">📷 Get Fresh QR Code / Reconnect</button>
+                <button type="submit" class="btn btn-reconnect">📷 Get Fresh QR Code (Reset Session)</button>
             </form>
             ${!isConnected ? `
             <form action="/pair-code" method="POST">
-                <button type="submit" class="btn btn-pair">🔢 Try Pairing Code Instead (+${MY_NUMBER})</button>
+                <button type="submit" class="btn btn-pair">🔢 Get Fresh Pairing Code (+${MY_NUMBER})</button>
             </form>` : ''}
         </div>
 
@@ -519,6 +580,59 @@ app.get('/', (req, res) => {
             </div>
         </div>
 
+        <script>
+            const wasConnected = ${isConnected ? 'true' : 'false'};
+            let renderedQR = "";
+
+            async function pollStatus() {
+                try {
+                    const res = await fetch('/qr-status');
+                    const data = await res.json();
+
+                    if (data.isConnected && !wasConnected) {
+                        window.location.reload();
+                        return;
+                    }
+
+                    const statusEl = document.getElementById('live-status');
+                    if (statusEl && data.statusMessage) {
+                        statusEl.textContent = data.statusMessage;
+                    }
+
+                    const qrWrap = document.getElementById('qr-wrap');
+                    const qrDiv = document.getElementById('qrcode');
+                    const pairWrap = document.getElementById('pair-wrap');
+                    const pairVal = document.getElementById('pair-code-val');
+
+                    if (!data.isConnected && data.latestQR) {
+                        pairWrap.style.display = 'none';
+                        qrWrap.style.display = 'block';
+                        if (data.latestQR !== renderedQR) {
+                            renderedQR = data.latestQR;
+                            qrDiv.innerHTML = '';
+                            new QRCode(qrDiv, {
+                                text: data.latestQR,
+                                width: 240,
+                                height: 240,
+                                correctLevel: QRCode.CorrectLevel.L
+                            });
+                        }
+                    } else if (!data.isConnected && data.latestPairCode) {
+                        qrWrap.style.display = 'none';
+                        pairWrap.style.display = 'block';
+                        pairVal.textContent = data.latestPairCode;
+                    } else {
+                        qrWrap.style.display = 'none';
+                        pairWrap.style.display = 'none';
+                    }
+                } catch (e) {}
+            }
+
+            if (!wasConnected) {
+                pollStatus();
+                setInterval(pollStatus, 3000);
+            }
+        </script>
     </body>
     </html>
     `);
@@ -589,18 +703,16 @@ app.post('/reconnect', (req, res) => {
         nextSendTime = null;
         isConnected = false;
         latestQR = null;
+        latestPairCode = null;
         saveData();
 
         safeCloseSocket();
+        clearAuthFolder();
 
-        if (fs.existsSync('auth_info_baileys')) {
-            fs.rmSync('auth_info_baileys', { recursive: true, force: true });
-        }
-
-        statusMessage = "⏳ Generating Fresh QR Code... Wait 4 sec & Refresh Page!";
+        statusMessage = "⏳ Generating Fresh QR Code... Wait 4 sec!";
         setTimeout(() => {
             isManualReconnect = false;
-            connectToWhatsApp();
+            connectToWhatsApp('qr');
         }, 1000);
     } catch (e) {
         statusMessage = `⚠️ Reconnect Error: ${e.message}`;
@@ -608,16 +720,31 @@ app.post('/reconnect', (req, res) => {
     res.redirect('/');
 });
 
-app.post('/pair-code', async (req, res) => {
+app.post('/pair-code', (req, res) => {
     try {
-        if (!sock || isConnected) return res.redirect('/');
-        const cleanNumber = MY_NUMBER.replace(/[^0-9]/g, '');
-        const rawCode = await sock.requestPairingCode(cleanNumber);
-        const formattedCode = rawCode ? (rawCode.match(/.{1,4}/g)?.join('-') || rawCode) : rawCode;
+        isManualReconnect = true;
+        if (timerId) {
+            clearTimeout(timerId);
+            timerId = null;
+        }
+        isRunning = false;
+        isProcessing = false;
+        nextSendTime = null;
+        isConnected = false;
         latestQR = null;
-        statusMessage = `📲 PAIRING CODE (+${cleanNumber}): ${formattedCode}`;
+        latestPairCode = null;
+        saveData();
+
+        safeCloseSocket();
+        clearAuthFolder();
+
+        statusMessage = `⏳ Generating Fresh Pairing Code for +${MY_NUMBER}...`;
+        setTimeout(() => {
+            isManualReconnect = false;
+            connectToWhatsApp('pair');
+        }, 1000);
     } catch (e) {
-        statusMessage = `⚠️ Pairing Code Error: ${e.message}. Use QR Code instead!`;
+        statusMessage = `⚠️ Pairing Code Error: ${e.message}`;
     }
     res.redirect('/');
 });
@@ -711,7 +838,6 @@ function buildTwoPartMessage(category, storeName) {
     return { msg1, msg2 };
 }
 
-// Auto-Retry helper so Msg 1 & Msg 2 never drop on minor socket hiccups
 async function sendTextWithRetry(jid, text, maxAttempts = 3) {
     let lastError = null;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -719,9 +845,7 @@ async function sendTextWithRetry(jid, text, maxAttempts = 3) {
             if (!sock || !isConnected) {
                 throw new Error('WhatsApp socket disconnected');
             }
-            const sent = await sock.sendMessage(jid, { text });
-            if (sent && sent.key) return sent;
-            return sent;
+            return await sock.sendMessage(jid, { text });
         } catch (err) {
             lastError = err;
             console.log(`Send attempt ${attempt} failed for ${jid}:`, err.message);
@@ -733,7 +857,6 @@ async function sendTextWithRetry(jid, text, maxAttempts = 3) {
     throw lastError || new Error('Failed to send message');
 }
 
-// Safe Auto-Archive helper (tries twice, never crashes queue)
 async function archiveChatSafely(jid, lastSentMsg) {
     if (!autoArchive || !sock || !isConnected || !lastSentMsg?.key) return false;
 
@@ -772,7 +895,6 @@ async function processQueue() {
         checkDailyReset();
         if (!isRunning || !isConnected || !sock) return;
 
-        // 1. Daytime Lock Check (IST)
         if (!isWithinActiveWindow()) {
             nextSendTime = null;
             statusMessage = `🌙 Sleep Mode: Active time (${startTime} - ${endTime} IST) bahar che. Auto-resuming at ${startTime} IST...`;
@@ -781,7 +903,6 @@ async function processQueue() {
             return;
         }
 
-        // 2. Daily Limit Check
         if (sentToday >= limitPerDay) {
             nextSendTime = null;
             statusMessage = `🎯 Daily limit (${sentToday}/${limitPerDay}) done! Auto-resuming tomorrow at ${startTime} IST...`;
@@ -815,7 +936,6 @@ async function processQueue() {
         const jid = waCheck.jid;
         const { msg1, msg2 } = buildTwoPartMessage(activeCategory, currentStore.name);
 
-        // Part 1: Natural typing + Send Msg 1 (with retry)
         try {
             await sock.presenceSubscribe(jid);
             await sleep(800);
@@ -827,8 +947,6 @@ async function processQueue() {
         if (!isRunning || !isConnected || !sock) return;
         const sentMsg1 = await sendTextWithRetry(jid, msg1, 3);
 
-        // Part 2: Natural Gap (3.5-5.5 sec) + Typing + Send Msg 2
-        // Note: Ek vaar Msg 1 gayo pachi STOP dabavai jay to pan Msg 2 puro moklse jethi adhuro msg na jay
         try {
             await sleep(1000);
             await sock.sendPresenceUpdate('composing', jid);
@@ -837,8 +955,6 @@ async function processQueue() {
         } catch (e) {}
 
         const sentMsg2 = await sendTextWithRetry(jid, msg2, 3);
-
-        // Step 3: Auto-Archive chat from Dada's main screen
         const archived = await archiveChatSafely(jid, sentMsg2 || sentMsg1);
 
         currentStore.status = 'Sent';
