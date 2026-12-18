@@ -37,6 +37,9 @@ let isManualReconnect = false;
 let connectMode = 'qr';
 let hasRequestedCode = false;
 let consecutive405 = 0;
+let consecutive440 = 0;
+let reconnectAttempts = 0;
+let lastDisconnectCode = 'None';
 let latestQR = null;
 let latestPairCode = null;
 let statusMessage = "⏳ Starting WhatsApp engine...";
@@ -206,14 +209,20 @@ function saveData() {
 
 loadSavedData();
 
-// ================= ANTI-SLEEP SELF-PING (RENDER) ================= //
+// ================= WATCHDOG + ANTI-SLEEP PING ================= //
 const RENDER_EXTERNAL_URL = process.env.RENDER_EXTERNAL_URL || "https://whatsapp-bot-8ig6.onrender.com";
 
 setInterval(() => {
     const isNewDay = checkDailyReset();
-    if (isNewDay && isRunning && isConnected && !isProcessing) {
-        scheduleNextQueue(1000);
+
+    // Watchdog: Auto-resume if bot is ON but timer was lost during a reconnect
+    if (isRunning && !isProcessing && !queueTimerId) {
+        console.log('🛡️ Watchdog: Resuming idle dispatcher queue...');
+        scheduleNextQueue(2000);
+    } else if (isNewDay && isRunning && isConnected && !isProcessing) {
+        scheduleNextQueue(1500);
     }
+
     try {
         const pingUrl = `${RENDER_EXTERNAL_URL.replace(/\/+$/, '')}/ping`;
         const client = pingUrl.startsWith('https') ? https : http;
@@ -228,11 +237,12 @@ app.get('/qr-status', (req, res) => {
         isConnected,
         latestQR,
         latestPairCode,
-        statusMessage
+        statusMessage,
+        lastDisconnectCode
     });
 });
 
-// ================= PERMANENT LIVE WA VERSION FETCHER (405 FIX) ================= //
+// ================= LIVE WA VERSION FETCHER ================= //
 function fetchLiveWaVersionFromSwJs() {
     return new Promise((resolve) => {
         const req = https.get(
@@ -269,14 +279,12 @@ function fetchLiveWaVersionFromSwJs() {
 }
 
 async function getLatestWAVersionSafe() {
-    // 1. Live client_revision direct Meta na web.whatsapp.com/sw.js mathi
     const liveSwVersion = await fetchLiveWaVersionFromSwJs();
     if (liveSwVersion) {
         console.log(`Live WA Web (sw.js): v${liveSwVersion.join('.')}`);
         return liveSwVersion;
     }
 
-    // 2. Baileys fetchLatestWaWebVersion (fakta isLatest === true hoy to j)
     try {
         if (typeof fetchLatestWaWebVersion === 'function') {
             const res = await fetchLatestWaWebVersion({});
@@ -287,13 +295,12 @@ async function getLatestWAVersionSafe() {
         }
     } catch (e) {}
 
-    // 3. Verified current fallback (stale 1043857760 avoid karva)
     const fallback = [2, 3000, 1056109635];
     console.log(`Fallback WA Web: v${fallback.join('.')}`);
     return fallback;
 }
 
-// ================= CLEAN SOCKET & TIMER MANAGEMENT ================= //
+// ================= CLEAN SOCKET & SMART BACKOFF ================= //
 function clearConnectionTimers() {
     if (reconnectTimerId) {
         clearTimeout(reconnectTimerId);
@@ -365,7 +372,8 @@ async function connectToWhatsApp(mode = 'qr') {
             logger: logger,
             browser: browserTuple,
             connectTimeoutMs: 60000,
-            keepAliveIntervalMs: 25000,
+            keepAliveIntervalMs: 30000,
+            defaultQueryTimeoutMs: 30000,
             emitOwnEvents: false,
             markOnlineOnConnect: false,
             syncFullHistory: false,
@@ -401,6 +409,8 @@ async function connectToWhatsApp(mode = 'qr') {
 
             if (qr && connectMode === 'qr') {
                 consecutive405 = 0;
+                consecutive440 = 0;
+                reconnectAttempts = 0;
                 latestQR = qr;
                 latestPairCode = null;
                 isConnected = false;
@@ -411,6 +421,9 @@ async function connectToWhatsApp(mode = 'qr') {
             if (connection === 'open') {
                 isConnected = true;
                 consecutive405 = 0;
+                consecutive440 = 0;
+                reconnectAttempts = 0;
+                lastDisconnectCode = 'None';
                 latestQR = null;
                 latestPairCode = null;
                 isManualReconnect = false;
@@ -419,7 +432,7 @@ async function connectToWhatsApp(mode = 'qr') {
                 console.log('✅ WhatsApp Connected Successfully!');
                 if (isRunning) {
                     statusMessage = `🚀 Auto-Pilot Active (${categoryNames[activeCategory]})`;
-                    if (!queueTimerId && !isProcessing) scheduleNextQueue(2000);
+                    if (!queueTimerId && !isProcessing) scheduleNextQueue(2500);
                 } else {
                     statusMessage = "✔️ WhatsApp Connected! Ready to send.";
                 }
@@ -428,7 +441,8 @@ async function connectToWhatsApp(mode = 'qr') {
                 if (isManualReconnect) return;
 
                 const statusCode = lastDisconnect?.error?.output?.statusCode;
-                console.log('Connection closed. Status code:', statusCode);
+                lastDisconnectCode = String(statusCode || 'timeout');
+                console.log('Connection closed. Status code:', lastDisconnectCode);
 
                 if (statusCode === DisconnectReason.loggedOut || statusCode === 401) {
                     isRunning = false;
@@ -437,7 +451,19 @@ async function connectToWhatsApp(mode = 'qr') {
                     nextSendTime = null;
                     saveData();
                     clearAuthFolder();
-                    statusMessage = "📲 Logged out. Click 'Get Fresh QR Code' below.";
+                    statusMessage = "📲 Logged out (Code 401). Click 'Get Fresh QR Code' below.";
+                    return;
+                }
+
+                if (statusCode === 440 || statusCode === DisconnectReason.connectionReplaced) {
+                    consecutive440++;
+                    if (consecutive440 <= 2) {
+                        statusMessage = `⚠️ Session Conflict (440). Waiting 45s before retry (${consecutive440}/2)...`;
+                        scheduleReconnect('qr', 45 * 1000);
+                    } else {
+                        statusMessage = "❌ Conflict 440: Dada na phone ma extra Linked Devices logout karo, pachi 'Get Fresh QR Code' dabavo.";
+                        clearConnectionTimers();
+                    }
                     return;
                 }
 
@@ -445,13 +471,10 @@ async function connectToWhatsApp(mode = 'qr') {
                     consecutive405++;
                     latestQR = null;
                     latestPairCode = null;
-
-                    if (consecutive405 === 1) {
-                        clearAuthFolder();
-                    }
+                    if (consecutive405 === 1) clearAuthFolder();
 
                     if (consecutive405 <= 3) {
-                        const waitSec = consecutive405 * 5;
+                        const waitSec = consecutive405 * 6;
                         statusMessage = `⚠️ Handshake 405 (Try ${consecutive405}/3). Waiting ${waitSec}s...`;
                         scheduleReconnect('qr', waitSec * 1000);
                     } else {
@@ -461,20 +484,26 @@ async function connectToWhatsApp(mode = 'qr') {
                     return;
                 }
 
-                if (
-                    statusCode === DisconnectReason.restartRequired ||
-                    statusCode === 515 ||
-                    sock?.authState?.creds?.registered ||
-                    Boolean(sock?.authState?.creds?.me)
-                ) {
-                    statusMessage = "🔄 Completing connection...";
-                    scheduleReconnect('qr', 2500);
+                if (statusCode === DisconnectReason.restartRequired || statusCode === 515) {
+                    statusMessage = "🔄 Restarting session (515)...";
+                    scheduleReconnect('qr', 3000);
+                    return;
+                }
+
+                const isReg = Boolean(sock?.authState?.creds?.registered || sock?.authState?.creds?.me);
+                if (isReg) {
+                    reconnectAttempts++;
+                    const waitSec = Math.min(60, reconnectAttempts * 8);
+                    statusMessage = `🔄 Reconnecting in ${waitSec}s (Code: ${lastDisconnectCode})...`;
+                    scheduleReconnect('qr', waitSec * 1000);
                 } else if (connectMode === 'pair' && latestPairCode) {
-                    statusMessage = `⚠️ Pairing timeout (Code ${statusCode || 'closed'}). Click 'Get Fresh Pairing Code' or use QR.`;
+                    statusMessage = `⚠️ Pairing timeout (Code ${lastDisconnectCode}). Click 'Get Fresh Pairing Code' or use QR.`;
                     clearConnectionTimers();
                 } else {
-                    statusMessage = `🔄 Reconnecting (Code ${statusCode || 'timeout'})...`;
-                    scheduleReconnect('qr', 5000);
+                    reconnectAttempts++;
+                    const waitSec = Math.min(45, reconnectAttempts * 6);
+                    statusMessage = `🔄 Refreshing QR in ${waitSec}s (Code: ${lastDisconnectCode})...`;
+                    scheduleReconnect('qr', waitSec * 1000);
                 }
             }
         });
@@ -483,7 +512,7 @@ async function connectToWhatsApp(mode = 'qr') {
     } catch (err) {
         console.log('Connection error:', err.message);
         statusMessage = `⚠️ Connection Error: ${err.message}`;
-        scheduleReconnect('qr', 6000);
+        scheduleReconnect('qr', 10000);
     }
 }
 
@@ -494,6 +523,7 @@ app.get('/', (req, res) => {
     checkDailyReset();
     if (!storesQueues[activeCategory]) activeCategory = 'jewelry';
     const currentQueue = storesQueues[activeCategory] || [];
+    const failedCount = currentQueue.filter(s => s.status === 'Failed').length;
     const istNow = getISTNow();
     const inWindow = isWithinActiveWindow();
 
@@ -526,7 +556,8 @@ app.get('/', (req, res) => {
             .btn-reconnect { background-color: #1c2733; border: 1px solid #d97706; color: #fbbf24; font-weight: 500; }
             .btn-pair { background-color: #1c2733; border: 1px solid #3b82f6; color: #60a5fa; font-weight: 500; }
             .btn-add { background-color: #00a870; border: 1px solid #00a870; color: #ffffff; margin-top: 10px; }
-            .btn-remove { background-color: #131b23; border: 1px solid #ef4444; color: #ef4444; font-weight: 500; padding: 10px; margin-bottom: 15px; }
+            .btn-remove { background-color: #131b23; border: 1px solid #ef4444; color: #ef4444; font-weight: 500; padding: 10px; margin-bottom: 10px; }
+            .btn-retry { background-color: #131b23; border: 1px solid #38bdf8; color: #38bdf8; font-weight: 500; padding: 10px; margin-bottom: 15px; }
             
             #qr-wrap { display: none; text-align: center; background: #ffffff; padding: 16px; border-radius: 10px; margin-bottom: 16px; }
             #qrcode { display: inline-block; margin: 0 auto; }
@@ -583,7 +614,7 @@ app.get('/', (req, res) => {
                 <b id="live-status" style="color: #fbbf24; font-size: 16px; letter-spacing: 0.4px;">${escapeHtml(statusMessage)}</b>
                 ${timerText}<br>
                 <small style="color: #00a870;">Category: <b>${categoryNames[activeCategory]}</b> | ⏰ Window: <b>${startTime} - ${endTime}</b></small><br>
-                <small style="color: #94a3b8;">📱 +${MY_NUMBER} | 📥 Auto-Archive: <b>${autoArchive ? 'ON' : 'OFF'}</b> | 🛡️ 16-Combo: <b>ON</b></small>
+                <small style="color: #94a3b8;">📱 +${MY_NUMBER} | 📥 Auto-Archive: <b>${autoArchive ? 'ON' : 'OFF'}</b> | Last Code: <b>${escapeHtml(lastDisconnectCode)}</b></small>
             </div>
             <div class="sent-counter">
                 Sent Today: ${sentToday} / ${limitPerDay}
@@ -626,7 +657,7 @@ app.get('/', (req, res) => {
         <div class="card">
             <h2>⚙️ Settings (${categoryNames[activeCategory]})</h2>
             <div class="info-pill">
-                ✨ <b>Safe 2-Part Engine + Auto-Archive:</b> Har store ko Msg 1 + Msg 2 (Auto-Retry sathe) jay che, ane 2 sec pachi chat automatic <b>Archived</b> ma chali jay che.
+                ✨ <b>Auto-Recovery Watchdog + Safe 2-Part Engine:</b> Disconnect thay to queue bandh nahi thay, jate resume thase ane 2 sec pachi chat <b>Archived</b> ma jase.
             </div>
             <form action="/save" method="POST">
                 <label>Limit/Day:</label>
@@ -673,6 +704,10 @@ app.get('/', (req, res) => {
 
         <div class="card">
             <h2>📋 Stores Queue (${currentQueue.length})</h2>
+            ${failedCount > 0 ? `
+            <form action="/retry-failed" method="POST">
+                <button type="submit" class="btn btn-retry">🔁 Retry 'Failed' Stores (${failedCount})</button>
+            </form>` : ''}
             <form action="/remove-sent" method="POST">
                 <button type="submit" class="btn btn-remove">🗑️ Remove Already 'Sent' Stores</button>
             </form>
@@ -805,6 +840,8 @@ app.post('/reconnect', (req, res) => {
     try {
         isManualReconnect = true;
         consecutive405 = 0;
+        consecutive440 = 0;
+        reconnectAttempts = 0;
         if (queueTimerId) {
             clearTimeout(queueTimerId);
             queueTimerId = null;
@@ -836,6 +873,8 @@ app.post('/pair-code', (req, res) => {
     try {
         isManualReconnect = true;
         consecutive405 = 0;
+        consecutive440 = 0;
+        reconnectAttempts = 0;
         if (queueTimerId) {
             clearTimeout(queueTimerId);
             queueTimerId = null;
@@ -926,6 +965,22 @@ app.post('/add', (req, res) => {
     res.redirect('/');
 });
 
+app.post('/retry-failed', (req, res) => {
+    let count = 0;
+    (storesQueues[activeCategory] || []).forEach(s => {
+        if (s.status === 'Failed') {
+            s.status = 'Pending';
+            count++;
+        }
+    });
+    saveData();
+    statusMessage = `🔁 Moved ${count} Failed stores back to Pending!`;
+    if (isRunning && isConnected && !isProcessing && !queueTimerId) {
+        scheduleNextQueue(1500);
+    }
+    res.redirect('/');
+});
+
 app.post('/remove-sent', (req, res) => {
     storesQueues[activeCategory] = (storesQueues[activeCategory] || []).filter(s => s.status !== 'Sent');
     statusMessage = `🗑️ Removed 'Sent' stores from ${categoryNames[activeCategory]}.`;
@@ -935,6 +990,15 @@ app.post('/remove-sent', (req, res) => {
 
 // ================= MESSAGE & AUTO-ARCHIVE ENGINE ================= //
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function waitForConnection(maxWaitMs = 15000) {
+    const start = Date.now();
+    while (Date.now() - start < maxWaitMs) {
+        if (isConnected && sock) return true;
+        await sleep(1000);
+    }
+    return Boolean(isConnected && sock);
+}
 
 function buildTwoPartMessage(category, storeName) {
     const catSet = messageSets[category] || messageSets.jewelry;
@@ -956,15 +1020,18 @@ async function sendTextWithRetry(jid, text, maxAttempts = 3) {
     let lastError = null;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         try {
-            if (!sock || !isConnected) {
-                throw new Error('WhatsApp socket disconnected');
+            const ready = await waitForConnection(15000);
+            if (!ready) {
+                const discErr = new Error('WhatsApp socket disconnected');
+                discErr.isDisconnect = true;
+                throw discErr;
             }
             return await sock.sendMessage(jid, { text });
         } catch (err) {
             lastError = err;
             console.log(`Send attempt ${attempt} failed for ${jid}:`, err.message);
             if (attempt < maxAttempts) {
-                await sleep(2500);
+                await sleep(3000);
             }
         }
     }
@@ -1004,10 +1071,22 @@ async function processQueue() {
     isProcessing = true;
 
     let currentStore = null;
+    let msg1Sent = false;
 
     try {
         checkDailyReset();
-        if (!isRunning || !isConnected || !sock) return;
+        if (!isRunning) return;
+
+        // Fix: Never silently stop if temporarily reconnecting
+        if (!isConnected || !sock) {
+            const ready = await waitForConnection(15000);
+            if (!ready) {
+                nextSendTime = null;
+                statusMessage = `⏳ Waiting for WhatsApp reconnect (Last Code: ${lastDisconnectCode}). Checking again in 30s...`;
+                if (isRunning) scheduleNextQueue(30 * 1000);
+                return;
+            }
+        }
 
         if (!isWithinActiveWindow()) {
             nextSendTime = null;
@@ -1050,16 +1129,16 @@ async function processQueue() {
         const jid = waCheck.jid;
         const { msg1, msg2 } = buildTwoPartMessage(activeCategory, currentStore.name);
 
+        // Lighter typing indicator (removed presenceSubscribe on unknown numbers)
         try {
-            await sock.presenceSubscribe(jid);
-            await sleep(800);
             await sock.sendPresenceUpdate('composing', jid);
             await sleep(2200 + Math.floor(Math.random() * 1300));
             await sock.sendPresenceUpdate('paused', jid);
         } catch (e) {}
 
-        if (!isRunning || !isConnected || !sock) return;
+        if (!isRunning) return;
         const sentMsg1 = await sendTextWithRetry(jid, msg1, 3);
+        msg1Sent = true;
 
         try {
             await sleep(1000);
@@ -1099,14 +1178,25 @@ async function processQueue() {
         }
     } catch (err) {
         console.log('Send Error:', err.message);
-        if (currentStore && currentStore.status === 'Pending') {
-            currentStore.status = 'Failed';
-            saveData();
-            statusMessage = `❌ Failed for ${currentStore.name}. Trying next in 1 min...`;
-        }
-        nextSendTime = Date.now() + 60000;
-        if (isRunning) {
-            scheduleNextQueue(60 * 1000);
+        const isNetworkError = Boolean(
+            err.isDisconnect ||
+            !isConnected ||
+            /closed|timeout|disconnected|timed out/i.test(err.message || '')
+        );
+
+        if (!msg1Sent && isNetworkError && currentStore) {
+            // Keep Pending if Msg 1 never went due to disconnect
+            statusMessage = `⏳ Network hiccup for ${currentStore.name}. Keeping Pending & retrying in 2 min...`;
+            nextSendTime = Date.now() + (2 * 60 * 1000);
+            if (isRunning) scheduleNextQueue(2 * 60 * 1000);
+        } else {
+            if (currentStore && currentStore.status === 'Pending') {
+                currentStore.status = 'Failed';
+                saveData();
+                statusMessage = `❌ Failed for ${currentStore.name}. Trying next in 1 min...`;
+            }
+            nextSendTime = Date.now() + 60000;
+            if (isRunning) scheduleNextQueue(60 * 1000);
         }
     } finally {
         isProcessing = false;
